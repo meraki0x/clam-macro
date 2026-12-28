@@ -543,13 +543,13 @@ class Tray:
         self.engine, self.icon_path, self.hwnd, self.ok = engine, icon_path, None, False
 
     def create(self):
+        self.taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")  # before the window exists
         hmod = kernel32.GetModuleHandleW(None)
         self._proc = WNDPROC(self._wndproc)  # keep a ref, or ctypes frees it and Windows crashes
         user32.RegisterClassW(ctypes.byref(WNDCLASSW(lpfnWndProc=self._proc, hInstance=hmod,
                                                      lpszClassName=TRAY_CLASS)))
         self.hwnd = user32.CreateWindowExW(0, TRAY_CLASS, "Clam Macro", 0, 0, 0, 0, 0,
                                            None, None, hmod, None)
-        self.taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
         n = user32.GetSystemMetrics(49)  # SM_CXSMICON: the tray size at this DPI
         self.hicon = user32.LoadImageW(None, self.icon_path, 1, n, n, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
         self.ok = bool(self._notify(NIM_ADD))
