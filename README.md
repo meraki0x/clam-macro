@@ -16,6 +16,51 @@ Windows may say "Windows protected your PC" because the app isn't signed: click 
 
 Click the version line at the bottom of the window to update.
 
+If Clam Macro suddenly disappears, or Windows Security says it's a Trojan, see
+[Windows Defender flagged or removed it](#windows-defender-flagged-or-removed-it).
+
+## Windows Defender flagged or removed it
+
+Sometimes Windows Defender quarantines Clam Macro. The app and its Start menu shortcut vanish, and
+Windows Security shows something like `Trojan:Script/Wacatac.H!ml` or `Trojan:Win32/Bearfoos.A!ml`,
+with "This program is dangerous and executes commands from an attacker."
+
+**This is a false alarm.** The `!ml` at the end means Defender's machine-learning *guess*, not a
+match with known malware. It often hits small unsigned apps built with PyInstaller, especially ones
+that read the keyboard, send key presses, and update themselves, which is exactly what a macro does.
+Clam Macro never takes commands from anywhere: it reads your keys and mouse, sends keys and clicks,
+saves settings on your PC, and only goes online to check this repo for updates. All the code is
+here in [`clam_macro.py`](clam_macro.py) if you want to check.
+
+### Get it back
+
+1. Open **Windows Security** (search for it in the Start menu).
+2. Go to **Virus & threat protection → Protection history**.
+3. Click the **Threat quarantined** entry that lists `ClamMacro.exe`.
+4. Click **Actions → Allow on device**. If Windows asks for permission, click **Yes**.
+   - *Allow on device* brings the app and shortcut back and stops Defender flagging that file
+     again. *Restore* also works, but Defender may remove it again the next time it runs.
+5. Open Clam Macro again. Your settings and keybinds are kept, since they're saved separately.
+
+If the file is gone and there's no entry to restore, download `ClamMacro.exe` again from the
+[latest release](../../releases/latest).
+
+### After an update
+
+Each new version is a new file, so Defender may flag it even if you allowed the old one. Allow it
+again the same way.
+
+### Help stop the false alarm
+
+Report it to Microsoft so Defender stops flagging it for everyone (free, takes a few minutes):
+
+1. Go to https://www.microsoft.com/wdsi/filesubmission and choose **Home customer**.
+2. Upload `ClamMacro.exe` and pick **Incorrectly detected as malware/malicious**.
+3. Paste the detection name from Protection history (for example `Trojan:Script/Wacatac.H!ml`).
+
+Only allow a copy you downloaded from this repo's [releases](../../releases). Don't allow a
+`ClamMacro.exe` that came from anywhere else.
+
 ## Build from source
 
 Python 3 (stdlib only) to run: `python clam_macro.py`. Self-test: `python clam_macro.py --selftest`.
