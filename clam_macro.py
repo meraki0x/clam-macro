@@ -1,0 +1,1424 @@
+"""Clam Macro - input helper for Roblox combat games (Windows only).
+
+Settings : Auto-run      one W press -> quick double-tap of W, keeps running while held
+           Auto-clicker  hold M1 to keep attacking; a single click fires a short burst
+           Hold Q        presses Q repeatedly at the same speed while Q is held (no burst)
+Keybinds : click a slot (1-0), then press any key or mouse side button for it.
+Hotkeys  : F5 shows the menu (or hides it if it has focus), F6 turns the auto features on/off (keybinds stay on).
+Tray     : closing the window keeps it running in the tray; right-click the icon to quit.
+           Launching it again (e.g. from Windows search) opens the running copy.
+
+Only acts while the Roblox window is focused, and pauses while you type in chat
+('/' opens it; Enter, Esc or a click closes it). Settings save to %APPDATA%\\ClamMacro.
+Stdlib only: tkinter + ctypes.   Self-test: python clam_macro.py --selftest
+"""
+import ctypes
+import ctypes.wintypes as w
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+# ---- Win32 -----------------------------------------------------------------
+ULONG_PTR, LRESULT = w.WPARAM, ctypes.c_ssize_t
+WH_KEYBOARD_LL, WH_MOUSE_LL = 13, 14
+WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x100, 0x101, 0x104, 0x105
+WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x200, 0x201, 0x202
+WM_XBUTTONDOWN, WM_XBUTTONUP, WM_TIMER = 0x20B, 0x20C, 0x113
+KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE = 0x2, 0x8
+MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x2, 0x4
+VK_W, VK_ESCAPE, VK_RETURN, VK_BACK, VK_DELETE, VK_SLASH = 0x57, 0x1B, 0x0D, 0x08, 0x2E, 0xBF
+VK_Q = 0x51  # hold Q = auto-click
+VK_F5, VK_F6 = 0x74, 0x75  # F5 show/hide menu, F6 macro on/off (reserved: can't be bound)
+TAG = 0xC1A4  # dwExtraInfo on everything we inject, so our hooks skip their own events
+DIGITS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", w.DWORD), ("scanCode", w.DWORD), ("flags", w.DWORD),
+                ("time", w.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class MSLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("pt", w.POINT), ("mouseData", w.DWORD), ("flags", w.DWORD),
+                ("time", w.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", w.WORD), ("wScan", w.WORD), ("dwFlags", w.DWORD),
+                ("time", w.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", w.LONG), ("dy", w.LONG), ("mouseData", w.DWORD),
+                ("dwFlags", w.DWORD), ("time", w.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class _U(ctypes.Union):
+    _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", w.DWORD), ("u", _U)]
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", w.UINT), ("dwTime", w.DWORD)]
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [("cbSize", w.DWORD), ("hWnd", w.HWND), ("uID", w.UINT), ("uFlags", w.UINT),
+                ("uCallbackMessage", w.UINT), ("hIcon", w.HICON), ("szTip", w.WCHAR * 128),
+                ("dwState", w.DWORD), ("dwStateMask", w.DWORD), ("szInfo", w.WCHAR * 256),
+                ("uVersion", w.UINT), ("szInfoTitle", w.WCHAR * 64), ("dwInfoFlags", w.DWORD),
+                ("guidItem", ctypes.c_byte * 16), ("hBalloonIcon", w.HICON)]
+
+
+HOOKPROC = ctypes.CFUNCTYPE(LRESULT, ctypes.c_int, w.WPARAM, w.LPARAM)
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [("style", w.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int), ("hInstance", w.HINSTANCE), ("hIcon", w.HICON),
+                ("hCursor", w.HANDLE), ("hbrBackground", w.HBRUSH), ("lpszMenuName", w.LPCWSTR),
+                ("lpszClassName", w.LPCWSTR)]
+for fn, res, args in [
+    ("SetWindowsHookExW", w.HHOOK, [ctypes.c_int, HOOKPROC, w.HINSTANCE, w.DWORD]),
+    ("UnhookWindowsHookEx", w.BOOL, [w.HHOOK]),
+    ("CallNextHookEx", LRESULT, [w.HHOOK, ctypes.c_int, w.WPARAM, w.LPARAM]),
+    ("SendInput", w.UINT, [w.UINT, ctypes.c_void_p, ctypes.c_int]),
+    ("GetMessageW", w.BOOL, [ctypes.POINTER(w.MSG), w.HWND, w.UINT, w.UINT]),
+    ("SetTimer", ULONG_PTR, [w.HWND, ULONG_PTR, w.UINT, ctypes.c_void_p]),
+    ("MapVirtualKeyW", w.UINT, [w.UINT, w.UINT]),
+    ("GetKeyNameTextW", ctypes.c_int, [w.LONG, w.LPWSTR, ctypes.c_int]),
+    ("GetForegroundWindow", w.HWND, []),
+    ("GetWindowTextW", ctypes.c_int, [w.HWND, w.LPWSTR, ctypes.c_int]),
+    ("GetWindowThreadProcessId", w.DWORD, [w.HWND, ctypes.POINTER(w.DWORD)]),
+    ("GetLastInputInfo", w.BOOL, [ctypes.POINTER(LASTINPUTINFO)]),
+    ("GetParent", w.HWND, [w.HWND]),
+    ("AttachThreadInput", w.BOOL, [w.DWORD, w.DWORD, w.BOOL]),
+    ("ShowWindow", w.BOOL, [w.HWND, ctypes.c_int]),
+    ("SetForegroundWindow", w.BOOL, [w.HWND]),
+    ("BringWindowToTop", w.BOOL, [w.HWND]),
+    ("IsWindow", w.BOOL, [w.HWND]),
+    ("FindWindowW", w.HWND, [w.LPCWSTR, w.LPCWSTR]),
+    ("RegisterClassW", w.ATOM, [ctypes.POINTER(WNDCLASSW)]),
+    ("CreateWindowExW", w.HWND, [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_int, ctypes.c_int, w.HWND, w.HMENU, w.HINSTANCE, w.LPVOID]),
+    ("DefWindowProcW", LRESULT, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
+    ("RegisterWindowMessageW", w.UINT, [w.LPCWSTR]),
+    ("LoadImageW", w.HANDLE, [w.HINSTANCE, w.LPCWSTR, w.UINT, ctypes.c_int, ctypes.c_int, w.UINT]),
+    ("GetSystemMetrics", ctypes.c_int, [ctypes.c_int]),
+    ("CreatePopupMenu", w.HMENU, []),
+    ("AppendMenuW", w.BOOL, [w.HMENU, w.UINT, ULONG_PTR, w.LPCWSTR]),
+    ("TrackPopupMenu", ctypes.c_int, [w.HMENU, w.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                      w.HWND, ctypes.c_void_p]),
+    ("DestroyMenu", w.BOOL, [w.HMENU]),
+    ("GetCursorPos", w.BOOL, [ctypes.POINTER(w.POINT)]),
+    ("PostMessageW", w.BOOL, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
+    ("TranslateMessage", w.BOOL, [ctypes.POINTER(w.MSG)]),
+    ("DispatchMessageW", LRESULT, [ctypes.POINTER(w.MSG)]),
+    ("AllowSetForegroundWindow", w.BOOL, [w.DWORD]),
+    ("MessageBoxW", ctypes.c_int, [w.HWND, w.LPCWSTR, w.LPCWSTR, w.UINT]),
+]:
+    getattr(user32, fn).restype, getattr(user32, fn).argtypes = res, args
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+shell32.Shell_NotifyIconW.restype = w.BOOL
+shell32.Shell_NotifyIconW.argtypes = [w.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+kernel32.GetModuleHandleW.restype, kernel32.GetModuleHandleW.argtypes = w.HMODULE, [w.LPCWSTR]
+kernel32.GetTickCount.restype = w.DWORD
+kernel32.GetCurrentThreadId.restype = w.DWORD
+kernel32.CreateMutexW.restype, kernel32.CreateMutexW.argtypes = w.HANDLE, [w.LPVOID, w.BOOL, w.LPCWSTR]
+kernel32.CloseHandle.argtypes = [w.HANDLE]
+
+APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "ClamMacro")
+CFG_PATH = os.path.join(APP_DIR, "settings.json")
+
+
+def log(msg):
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        with open(os.path.join(APP_DIR, "log.txt"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+
+
+# ---- input injection -------------------------------------------------------
+def send_key(vk, up=False):
+    # Scan-code input looks like a real keyboard; many games (Roblox included) ignore vk-only input.
+    i = INPUT(type=1)
+    i.u.ki = KEYBDINPUT(vk, user32.MapVirtualKeyW(vk, 0),
+                        KEYEVENTF_SCANCODE | (KEYEVENTF_KEYUP if up else 0), 0, TAG)
+    user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(INPUT))
+
+
+def send_mouse(down):
+    i = INPUT(type=0)
+    i.u.mi = MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTDOWN if down else MOUSEEVENTF_LEFTUP, 0, TAG)
+    user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(INPUT))
+
+
+def key_name(vk, scan, ext):
+    buf = ctypes.create_unicode_buffer(32)
+    if scan and user32.GetKeyNameTextW((scan << 16) | (ext << 24), buf, 32):
+        return buf.value
+    return f"Key {vk}"
+
+
+def roblox_focused():
+    buf = ctypes.create_unicode_buffer(16)
+    user32.GetWindowTextW(user32.GetForegroundWindow(), buf, 16)
+    return buf.value == "Roblox"
+
+
+def own_window_focused():
+    pid = w.DWORD()
+    user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
+    return pid.value == os.getpid()
+
+
+def bring_to_front(hwnd):
+    # Windows refuses SetForegroundWindow from a background app; sharing the foreground
+    # thread's input state for a moment is the standard way through.
+    fg_tid = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
+    me = kernel32.GetCurrentThreadId()
+    attached = fg_tid != me and user32.AttachThreadInput(me, fg_tid, True)
+    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    user32.SetForegroundWindow(hwnd)
+    user32.BringWindowToTop(hwnd)
+    if attached:
+        user32.AttachThreadInput(me, fg_tid, False)
+
+
+def beep(on):
+    import winsound
+    threading.Thread(target=winsound.Beep, args=(1100 if on else 550, 110), daemon=True).start()
+
+
+# ---- settings --------------------------------------------------------------
+DEFAULTS = {"autorun": False, "autoclick": False, "q_click": False, "only_roblox": True,
+            "tap_hold": 40, "tap_gap": 40, "cps": 15, "burst": 3, "binds": {}}
+LIMITS = {"tap_hold": (10, 150), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
+
+
+def load_cfg(path=None):
+    cfg = dict(DEFAULTS, binds={})
+    try:
+        with open(path or CFG_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    if type(data.get("tap_ms")) is int:  # v2 had one timing; carry it over to both new ones
+        data.setdefault("tap_hold", data["tap_ms"])
+        data.setdefault("tap_gap", data["tap_ms"])
+    for k, default in DEFAULTS.items():
+        if type(data.get(k)) is type(default):
+            cfg[k] = data[k]
+    for k, (lo, hi) in LIMITS.items():
+        cfg[k] = min(hi, max(lo, cfg[k]))
+    cfg["binds"] = {d: {"src": b["src"], "name": b["name"]} for d, b in cfg["binds"].items()
+                    if d in DIGITS and isinstance(b, dict)
+                    and isinstance(b.get("src"), str) and isinstance(b.get("name"), str)}
+    return cfg
+
+
+def save_cfg(cfg, path=None):
+    path = path or CFG_PATH
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=1)
+        os.replace(path + ".tmp", path)  # atomic: a crash never leaves half a file
+    except OSError as e:
+        log(f"save failed: {e}")
+
+
+# ---- engine: all input logic, testable without hooks -----------------------
+class Engine:
+    def __init__(self, cfg=None, send_key=send_key, send_mouse=send_mouse,
+                 focused=roblox_focused, own=own_window_focused, cfg_path=None, beep=beep):
+        self.cfg = cfg if cfg is not None else load_cfg(cfg_path)
+        self.cfg_path = cfg_path
+        self.send_key, self.send_mouse, self.focused, self.own = send_key, send_mouse, focused, own
+        self.beep = beep
+        self.on_toggle = lambda: None    # set by the tray to refresh its tooltip
+        self.lock = threading.Lock()
+        self.enabled = True              # F6 master switch; starts on every launch
+        self.hot_held = set()            # F5/F6 currently down, so auto-repeat can't re-fire
+        self.ui_events = queue.Queue()   # ("f5", focused hwnd) | ("show", None) | ("quit", None)
+        self.chat = False
+        self.capture = None              # slot digit waiting for a key, set by the UI
+        self.captured = queue.Queue()    # (digit, bind | None=clear | False=cancel) for the UI
+        self.held = {}                   # source -> digit vk we are holding down for it
+        self.w_phys = self.w_active = self.w_seq = False
+        self.m1 = self.m1_blocked = False
+        self.q_held = False              # Q held down for the hold-Q clicker
+        self.pending = 0
+        self.wake = threading.Event()
+        self.last_cb = kernel32.GetTickCount()
+        self.hook_error = None
+        self.rebuild()
+
+    # -- settings
+    def rebuild(self):
+        self._src = {b["src"]: ord(d) for d, b in self.cfg["binds"].items()}  # '0'-'9' vk == ascii
+
+    def save(self):
+        save_cfg(self.cfg, self.cfg_path)
+
+    def set_bind(self, digit, bind):
+        binds = {d: b for d, b in self.cfg["binds"].items()
+                 if d != digit and not (bind and b["src"] == bind["src"])}  # one key, one slot
+        if bind:
+            binds[digit] = bind
+        self.cfg["binds"] = binds
+        self.rebuild()
+        self.save()
+
+    # -- gating
+    def in_game(self):  # F6 (self.enabled) only gates the auto features, never keybinds
+        return self.focused() if self.cfg["only_roblox"] else not self.own()
+
+    def toggle_enabled(self):
+        self.enabled = not self.enabled
+        if not self.enabled:
+            self.release_all()
+        self.beep(self.enabled)  # you can't see the menu from inside the game
+        self.on_toggle()
+
+    def ready(self):  # the clicker may run
+        return self.enabled and not self.chat and self.in_game()
+
+    # -- capture (click a slot, press a key)
+    def _capture_done(self, result):
+        digit, self.capture = self.capture, None
+        self.captured.put((digit, result))
+
+    # -- keyboard
+    def on_key(self, vk, scan, ext, down):
+        """Return True to block the physical key."""
+        if vk in (VK_F5, VK_F6):  # global hotkeys: work anywhere, even with the macro off
+            if not down:
+                self.hot_held.discard(vk)
+            elif vk not in self.hot_held:
+                self.hot_held.add(vk)
+                if vk == VK_F6:
+                    self.toggle_enabled()
+                else:
+                    self.ui_events.put(("f5", user32.GetForegroundWindow()))
+            return True
+        if self.capture is not None and down:  # releases still pass, or a key could stick
+            if vk == VK_ESCAPE:
+                self._capture_done(False)
+            elif vk in (VK_BACK, VK_DELETE):
+                self._capture_done(None)
+            else:
+                self._capture_done({"src": f"k{vk}", "name": key_name(vk, scan, ext)})
+            return True
+        src = f"k{vk}"
+        if not down:  # releases are handled even if Roblox lost focus, so nothing sticks
+            tgt = self.held.pop(src, None)
+            if tgt:
+                self.send_key(tgt, True)
+                return True
+            if vk == VK_Q and self.q_held:
+                self.q_held = False
+                return True
+            return vk == VK_W and self._w_up()
+        if not self.in_game():
+            return False
+        if self.chat:
+            if vk in (VK_RETURN, VK_ESCAPE):
+                self.chat = False
+            return False
+        tgt = self._src.get(src)
+        if tgt:
+            if src not in self.held:  # swallow auto-repeat
+                self.held[src] = tgt
+                self.send_key(tgt)
+            return True
+        if vk == VK_SLASH:
+            self.chat = True
+            return False
+        if not self.enabled:
+            return False
+        if vk == VK_W and self.cfg["autorun"]:
+            self._w_down()
+            return True
+        if vk == VK_Q and self.cfg["q_click"]:  # the real Q is held back; the clicker sends Q taps
+            if not self.q_held:
+                self.q_held = True
+                self.wake.set()
+            return True
+        return False
+
+    # -- auto-run: physical W is blocked; we send down, up, down(held) with real gaps
+    def _w_down(self):
+        with self.lock:
+            self.w_phys = True
+            if self.w_active:
+                return
+            self.w_active = self.w_seq = True
+        threading.Thread(target=self._w_sequence, daemon=True).start()
+
+    def _w_sequence(self):
+        # both waits must span game frames or the game never sees the first tap
+        self.send_key(VK_W)
+        time.sleep(self.cfg["tap_hold"] / 1000)
+        self.send_key(VK_W, True)
+        time.sleep(self.cfg["tap_gap"] / 1000)
+        self.send_key(VK_W)
+        with self.lock:
+            self.w_seq = False
+            if not self.w_phys:  # let go during the sequence
+                self.send_key(VK_W, True)
+                self.w_active = False
+
+    def _w_up(self):
+        with self.lock:
+            if not self.w_active:
+                return False
+            self.w_phys = False
+            if not self.w_seq:
+                self.send_key(VK_W, True)
+                self.w_active = False
+        return True
+
+    # -- mouse
+    def on_mouse(self, msg, xbtn):
+        """Return True to block the physical mouse event."""
+        if self.capture is not None and msg == WM_XBUTTONDOWN:
+            self._capture_done({"src": f"m{xbtn}", "name": f"Mouse {xbtn + 3}"})
+            return True
+        if msg == WM_LBUTTONUP:
+            self.m1 = False
+            blocked, self.m1_blocked = self.m1_blocked, False
+            return blocked
+        if msg == WM_XBUTTONUP:
+            tgt = self.held.pop(f"m{xbtn}", None)
+            if tgt:
+                self.send_key(tgt, True)
+            return bool(tgt)
+        if msg not in (WM_LBUTTONDOWN, WM_XBUTTONDOWN) or not self.in_game():
+            return False
+        if msg == WM_LBUTTONDOWN:
+            self.chat = False  # clicking back into the game closes Roblox chat
+            if not (self.cfg["autoclick"] and self.enabled):
+                return False
+            self.m1 = self.m1_blocked = True
+            self.pending = max(self.pending, self.cfg["burst"])
+            self.wake.set()
+            return True
+        src = f"m{xbtn}"
+        tgt = None if self.chat else self._src.get(src)
+        if tgt and src not in self.held:
+            self.held[src] = tgt
+            self.send_key(tgt)
+        return bool(tgt)
+
+    def clicker_loop(self):
+        while True:
+            c = self.cfg
+            # M1 clicker (burst + hold) clicks the mouse; hold-Q spams Q taps (hold only). Same speed.
+            m1 = c["autoclick"] and (self.pending > 0 or self.m1)
+            q = c["q_click"] and self.q_held
+            if m1 or q:
+                if not self.ready():  # left Roblox: stop; a held Q resumes on its next auto-repeat
+                    self.pending, self.m1, self.q_held = 0, False, False
+                    continue
+                if m1:
+                    self.send_mouse(True)
+                if q:
+                    self.send_key(VK_Q)
+                time.sleep(0.01)  # a down and up in the same frame can be missed
+                if m1:
+                    self.send_mouse(False)
+                if q:
+                    self.send_key(VK_Q, True)  # always paired with the down: Q never sticks
+                if m1 and self.pending > 0:
+                    self.pending -= 1
+                time.sleep(max(0.0, 1 / c["cps"] - 0.01))
+            else:
+                if not c["autoclick"]:
+                    self.pending, self.m1 = 0, False
+                if not c["q_click"]:
+                    self.q_held = False
+                self.wake.wait(0.1)
+                self.wake.clear()
+
+    def release_all(self):
+        for tgt in list(self.held.values()):
+            self.send_key(tgt, True)
+        self.held.clear()
+        with self.lock:
+            if self.w_active and not self.w_seq:
+                self.send_key(VK_W, True)
+                self.w_active = False
+        self.pending, self.m1, self.q_held = 0, False, False
+
+    # -- raw hook callbacks
+    def _kb_cb(self, n, wp, lp):
+        self.last_cb = kernel32.GetTickCount()
+        if n == 0:
+            k = KBDLLHOOKSTRUCT.from_address(lp)
+            if k.dwExtraInfo != TAG:
+                try:
+                    if self.on_key(k.vkCode, k.scanCode, k.flags & 1, wp in (WM_KEYDOWN, WM_SYSKEYDOWN)):
+                        return 1
+                except Exception:
+                    log(traceback.format_exc())
+        return user32.CallNextHookEx(None, n, wp, lp)
+
+    def _ms_cb(self, n, wp, lp):
+        self.last_cb = kernel32.GetTickCount()
+        if n == 0 and wp != WM_MOUSEMOVE:
+            m = MSLLHOOKSTRUCT.from_address(lp)
+            if m.dwExtraInfo != TAG:
+                try:
+                    if self.on_mouse(wp, (m.mouseData >> 16) & 0xFFFF):
+                        return 1
+                except Exception:
+                    log(traceback.format_exc())
+        return user32.CallNextHookEx(None, n, wp, lp)
+
+    def hook_loop(self, ready_evt=None, tray=None):
+        procs = (HOOKPROC(self._kb_cb), HOOKPROC(self._ms_cb))  # keep refs alive
+        hmod = kernel32.GetModuleHandleW(None)
+        hooks = []
+
+        def install():
+            for h in hooks:
+                user32.UnhookWindowsHookEx(h)
+            hooks[:] = [user32.SetWindowsHookExW(WH_KEYBOARD_LL, procs[0], hmod, 0),
+                        user32.SetWindowsHookExW(WH_MOUSE_LL, procs[1], hmod, 0)]
+            if not all(hooks):
+                self.hook_error = f"hook install failed (error {ctypes.get_last_error()})"
+                log(self.hook_error)
+            self.last_cb = kernel32.GetTickCount()
+
+        install()
+        if tray:
+            tray.create()  # same thread: its window needs this message loop
+        if ready_evt:
+            ready_evt.set()
+        user32.SetTimer(None, 0, 2000, None)
+        lii = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+        msg = w.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            # Windows silently drops a low-level hook that ever times out; reinstall if input
+            # kept arriving but our callbacks stopped.
+            if msg.message == WM_TIMER and not msg.hWnd and user32.GetLastInputInfo(ctypes.byref(lii)):
+                gap = (lii.dwTime - self.last_cb) & 0xFFFFFFFF
+                if 1500 < gap < 0x80000000:  # also fires harmlessly while an admin window has focus
+                    install()
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+
+# ---- system tray -------------------------------------------------------------
+TRAY_CLASS = "ClamMacroTray"
+WM_TRAY, WM_SHOW_EXISTING = 0x8001, 0x8002  # WM_APP + n
+NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
+NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 0x1, 0x2, 0x4, 0x10
+WM_LBUTTONDBLCLK, WM_RBUTTONUP = 0x203, 0x205
+
+
+class Tray:
+    """Tray icon so the app keeps running (and keybinds keep working) with the window closed.
+    Lives on the hook thread, which already runs a message loop."""
+
+    def __init__(self, engine, icon_path):
+        self.engine, self.icon_path, self.hwnd, self.ok = engine, icon_path, None, False
+
+    def create(self):
+        hmod = kernel32.GetModuleHandleW(None)
+        self._proc = WNDPROC(self._wndproc)  # keep a ref, or ctypes frees it and Windows crashes
+        user32.RegisterClassW(ctypes.byref(WNDCLASSW(lpfnWndProc=self._proc, hInstance=hmod,
+                                                     lpszClassName=TRAY_CLASS)))
+        self.hwnd = user32.CreateWindowExW(0, TRAY_CLASS, "Clam Macro", 0, 0, 0, 0, 0,
+                                           None, None, hmod, None)
+        self.taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
+        n = user32.GetSystemMetrics(49)  # SM_CXSMICON: the tray size at this DPI
+        self.hicon = user32.LoadImageW(None, self.icon_path, 1, n, n, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
+        self.ok = bool(self._notify(NIM_ADD))
+        if not self.ok:
+            log("tray icon failed")
+
+    def _notify(self, msg, info=""):
+        d = NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW), hWnd=self.hwnd, uID=1,
+                            uFlags=NIF_MESSAGE | NIF_ICON | NIF_TIP | (NIF_INFO if info else 0),
+                            uCallbackMessage=WM_TRAY, hIcon=self.hicon)
+        d.szTip = "Clam Macro" + ("" if self.engine.enabled else " (off)")
+        if info:
+            d.szInfo, d.szInfoTitle = info, "Clam Macro"
+        return shell32.Shell_NotifyIconW(msg, ctypes.byref(d))
+
+    def update(self):
+        return self.hwnd and self._notify(NIM_MODIFY)
+
+    def balloon(self, text):
+        return self.hwnd and self._notify(NIM_MODIFY, text)
+
+    def remove(self):
+        if self.hwnd:
+            d = NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW), hWnd=self.hwnd, uID=1)
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(d))
+
+    def _wndproc(self, hwnd, msg, wp, lp):
+        try:
+            if msg == WM_TRAY:
+                ev = lp & 0xFFFF
+                if ev in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
+                    self.engine.ui_events.put(("show", None))
+                elif ev == WM_RBUTTONUP:
+                    self._menu()
+                return 0
+            if msg == WM_SHOW_EXISTING:  # sent by a second launch (e.g. from Windows search)
+                self.engine.ui_events.put(("show", None))
+                return 0
+            if msg == self.taskbar_created:  # Explorer restarted: put the icon back
+                self._notify(NIM_ADD)
+                return 0
+        except Exception:
+            log(traceback.format_exc())
+        return user32.DefWindowProcW(hwnd, msg, wp, lp)
+
+    def _menu(self):
+        m = user32.CreatePopupMenu()
+        user32.AppendMenuW(m, 0, 1, "Open Clam Macro\tF5")
+        user32.AppendMenuW(m, 0x8 if self.engine.enabled else 0, 2, "Auto features on\tF6")  # MF_CHECKED
+        user32.AppendMenuW(m, 0x800, 0, None)  # MF_SEPARATOR
+        user32.AppendMenuW(m, 0, 3, "Quit")
+        pt = w.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        user32.SetForegroundWindow(self.hwnd)  # else the menu won't close on an outside click
+        cmd = user32.TrackPopupMenu(m, 0x100 | 0x2, pt.x, pt.y, 0, self.hwnd, None)  # RETURNCMD|RIGHTBUTTON
+        user32.PostMessageW(self.hwnd, 0, 0, 0)
+        user32.DestroyMenu(m)
+        if cmd == 1:
+            self.engine.ui_events.put(("show", None))
+        elif cmd == 2:
+            self.engine.toggle_enabled()
+        elif cmd == 3:
+            self.engine.ui_events.put(("quit", None))
+
+
+# ---- updates (GitHub Releases) ---------------------------------------------
+VERSION = "1.0.0"          # bump for every release; the tag is "v" + VERSION
+REPO = ""                  # "owner/name" of the public GitHub repo
+ASSET = "ClamMacro.exe"    # the release file the updater downloads
+FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
+
+
+def version_tuple(v):
+    try:
+        return tuple(int(x) for x in v.strip().lstrip("vV").split("."))
+    except ValueError:
+        return ()
+
+
+def latest_release(timeout=8):
+    """(version, download url) of the newest GitHub release, or None if it has no exe."""
+    import urllib.request
+    req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
+                                 headers={"User-Agent": "ClamMacro", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.load(r)
+    url = next((a["browser_download_url"] for a in data.get("assets", []) if a.get("name") == ASSET), None)
+    return (data.get("tag_name", "").lstrip("vV"), url) if url else None
+
+
+def install_update(url, exe=None):
+    """Download the new exe beside the running one and swap them; the caller then restarts."""
+    import urllib.request
+    exe = exe or sys.executable
+    new, old = exe + ".new", exe + ".old"
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "ClamMacro"}),
+                                timeout=120) as r, open(new, "wb") as f:
+        shutil.copyfileobj(r, f)
+    with open(new, "rb") as f:
+        ok = f.read(2) == b"MZ" and os.path.getsize(new) > 1_000_000
+    if not ok:
+        os.remove(new)
+        raise ValueError("the download isn't a valid program")
+    try:
+        os.remove(old)  # left over from the previous update
+    except OSError:
+        pass
+    os.replace(exe, old)  # Windows lets a running exe be renamed, not overwritten
+    try:
+        os.replace(new, exe)
+    except OSError:
+        os.replace(old, exe)  # put the working copy back
+        raise
+
+
+def restart_updated():
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("_MEI", "_PYI"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # new copy unpacks itself, not reuse ours
+    subprocess.Popen([sys.executable, "--updated"], env=env, close_fds=True)
+
+
+# ---- UI --------------------------------------------------------------------
+BG, PANEL, HOVER, BORDER, TRACK = "#0e1014", "#161920", "#1c2029", "#252a35", "#2d3340"
+TEXT, MUTED, ACCENT, GREEN, AMBER, RED = "#eef0f4", "#8a90a0", "#ff7a59", "#3ddc84", "#ffb84d", "#ff5c5c"
+TOGGLE_LAST = 8  # assets/toggle_0..8: the slide animation frames from make_assets.py
+
+
+def resource(rel):
+    return os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), rel)
+
+
+def mix(a, b, t):
+    """Blend two #rrggbb colours (t=0 -> a, t=1 -> b)."""
+    a, b = int(a[1:], 16), int(b[1:], 16)
+    return "#%02x%02x%02x" % tuple(round(((a >> s) & 255) + (((b >> s) & 255) - ((a >> s) & 255)) * t)
+                                   for s in (16, 8, 0))
+
+
+def run_ui(engine, tray=None):
+    import math
+    import tkinter as tk
+
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except (AttributeError, OSError):
+        pass
+    root = tk.Tk()
+    S = root.winfo_fpixels("1i") / 96
+    px = lambda n: int(round(n * S))  # noqa: E731
+    k = 2 if S >= 1.5 else 1
+    names = (["logo", "knob"] + [f"toggle_{i}" for i in range(TOGGLE_LAST + 1)]
+             + [f"corner_{c}_{p}" for c in ("panel", "hover") for p in ("tl", "tr", "bl", "br")])
+    images = {n: tk.PhotoImage(file=resource(f"assets/{n}@{k}x.png")) for n in names}
+    root.images = images  # Tk forgets images that Python garbage-collects
+
+    root.title("Clam Macro")
+    root.configure(bg=BG)
+    root.resizable(False, False)
+    root.attributes("-alpha", 0.0)  # fades in once built
+    try:
+        root.iconbitmap(default=resource("assets/clam.ico"))
+    except tk.TclError:
+        pass
+    F = "Segoe UI"
+    F_TITLE, F_H, F_B, F_S = (F + " Semibold", 17), (F + " Semibold", 11), (F + " Semibold", 10), (F, 9)
+    W = 420  # content width (dip)
+    cfg = engine.cfg
+
+    # -- animation: one running animation per key; starting a new one cancels the old
+    gen = {}
+
+    def animate(key, ms, step, done=None):
+        gen[key] = gen.get(key, 0) + 1
+        me, start = gen[key], time.perf_counter()
+
+        def frame():
+            if gen.get(key) != me:
+                return
+            t = min(1.0, (time.perf_counter() - start) * 1000 / ms)
+            step(1 - (1 - t) ** 3)  # ease-out
+            if t < 1:
+                root.after(15, frame)
+            elif done:
+                done()
+        frame()
+
+    def fade(to, done=None):
+        a0 = float(root.attributes("-alpha"))
+        animate("fade", 170, lambda t: root.attributes("-alpha", a0 + (to - a0) * t), done)
+
+    def hover_fg(wdg, normal, hot, is_hot=lambda: False):
+        wdg.bind("<Enter>", lambda e: wdg.config(fg=hot), add="+")
+        wdg.bind("<Leave>", lambda e: wdg.config(fg=hot if is_hot() else normal), add="+")
+
+    def rounded(parent):
+        """Borderless card with anti-aliased rounded corners (corner images over a square frame)."""
+        f = tk.Frame(parent, bg=PANEL)
+        f.corners = []
+        for pos, kw in (("tl", dict(x=0, y=0, anchor="nw")), ("tr", dict(relx=1, y=0, anchor="ne")),
+                        ("bl", dict(x=0, rely=1, anchor="sw")), ("br", dict(relx=1, rely=1, anchor="se"))):
+            c = tk.Label(f, image=images[f"corner_panel_{pos}"], bd=0, bg=BG)
+            c.place(**kw)
+            f.corners.append((c, pos))
+        return f
+
+    def set_card_bg(f, parts, hot):
+        for wdg in parts:
+            wdg.config(bg=HOVER if hot else PANEL)
+        for c, pos in f.corners:
+            c.config(image=images[f"corner_{'hover' if hot else 'panel'}_{pos}"])
+
+    # -- header
+    head = tk.Frame(root, bg=BG)
+    head.pack(fill="x", padx=px(20), pady=(px(18), px(12)))
+    tk.Label(head, image=images["logo"], bg=BG).pack(side="left")
+    tbox = tk.Frame(head, bg=BG)
+    tbox.pack(side="left", padx=(px(14), 0))
+    tk.Label(tbox, text="Clam Macro", font=F_TITLE, bg=BG, fg=TEXT).pack(anchor="w")
+    srow = tk.Frame(tbox, bg=BG)
+    srow.pack(anchor="w")
+    dot = tk.Label(srow, text="\u25cf", font=F_B, bg=BG, fg=MUTED)
+    dot.pack(side="left")
+    status = tk.Label(srow, text="", font=F_B, bg=BG, fg=MUTED)
+    status.pack(side="left", padx=(px(4), 0))
+
+    # -- tabs with a sliding underline
+    tabbar = tk.Frame(root, bg=BG)
+    tabbar.pack(fill="x", padx=px(20))
+    tk.Frame(root, bg=BORDER, height=1).pack(fill="x", padx=px(20))
+    underline = tk.Frame(tabbar, bg=ACCENT, height=px(2))
+    body = tk.Frame(root, bg=BG)
+    body.pack(fill="both", expand=True, padx=px(20), pady=px(14))
+    body.columnconfigure(0, weight=1)
+    tabs, current, ul = {}, [None], [0.0, 0.0]
+
+    def show(name):
+        current[0] = name
+        for n, (lbl, page) in tabs.items():
+            lbl.config(fg=TEXT if n == name else MUTED)
+        tabs[name][1].tkraise()  # pages share one grid cell, so the window never resizes
+        root.update_idletasks()
+        lbl = tabs[name][0]
+        # reqwidth: before the window is first drawn, winfo_width is still 1
+        x0, w0, x1, w1 = ul[0], ul[1], lbl.winfo_x(), lbl.winfo_reqwidth()
+
+        def step(t):
+            ul[:] = [x0 + (x1 - x0) * t, w0 + (w1 - w0) * t]
+            underline.place(x=int(ul[0]), rely=1, anchor="sw", width=max(1, int(ul[1])))
+        if not w0:
+            step(1)
+        else:
+            animate("tab", 240, step)
+
+    def add_tab(name):
+        lbl = tk.Label(tabbar, text=name, font=F_H, bg=BG, fg=MUTED, cursor="hand2")
+        lbl.pack(side="left", padx=(0, px(22)), pady=(0, px(8)))
+        lbl.bind("<Button-1>", lambda e: show(name))
+        lbl.bind("<Enter>", lambda e: lbl.config(fg=TEXT if current[0] == name else "#c4c9d4"))
+        lbl.bind("<Leave>", lambda e: lbl.config(fg=TEXT if current[0] == name else MUTED))
+        page = tk.Frame(body, bg=BG)
+        page.grid(row=0, column=0, sticky="nsew")
+        tabs[name] = (lbl, page)
+        return page
+
+    def card(parent):
+        outer = rounded(parent)
+        outer.pack(fill="x", pady=(0, px(10)))
+        inner = tk.Frame(outer, bg=PANEL)
+        inner.pack(fill="x", padx=px(16), pady=px(14))
+        return inner
+
+    def toggle(parent, key):
+        pos = [float(TOGGLE_LAST if cfg[key] else 0)]
+        lbl = tk.Label(parent, bg=PANEL, cursor="hand2", bd=0, image=images[f"toggle_{int(pos[0])}"])
+
+        def flip(_):
+            cfg[key] = not cfg[key]
+            if key == "autorun" and not cfg[key]:
+                engine.release_all()
+            engine.save()
+            a, b = pos[0], float(TOGGLE_LAST if cfg[key] else 0)
+
+            def step(t):
+                pos[0] = a + (b - a) * t
+                lbl.config(image=images[f"toggle_{round(pos[0])}"])
+            animate(("toggle", key), 200, step)
+        lbl.bind("<Button-1>", flip)
+        return lbl
+
+    def setting(parent, title, desc, key):
+        c = card(parent)
+        top = tk.Frame(c, bg=PANEL)
+        top.pack(fill="x")
+        tk.Label(top, text=title, font=F_H, bg=PANEL, fg=TEXT).pack(side="left")
+        toggle(top, key).pack(side="right")
+        tk.Label(c, text=desc, font=F_S, bg=PANEL, fg=MUTED, justify="left",
+                 wraplength=px(W - 90)).pack(anchor="w", pady=(px(4), 0))
+        return c
+
+    def slider(parent, label, unit, key):
+        lo, hi = LIMITS[key]
+        row = tk.Frame(parent, bg=PANEL)
+        row.pack(fill="x", pady=(px(12), 0))
+        tk.Label(row, text=label, font=F_S, bg=PANEL, fg=TEXT).pack(side="left")
+        val = tk.Label(row, text=f"{cfg[key]} {unit}", font=F_B, bg=PANEL, fg=ACCENT)
+        val.pack(side="right")
+        cw, ch, pad = px(W - 34), px(24), px(10)
+        cv = tk.Canvas(parent, width=cw, height=ch, bg=PANEL, highlightthickness=0, cursor="hand2")
+        cv.pack(fill="x", pady=(px(4), 0))
+        xof = lambda v: pad + (v - lo) / (hi - lo) * (cw - 2 * pad)  # noqa: E731
+        shown = [float(cfg[key])]  # drawn position, glides toward the real value
+
+        def draw():
+            cv.delete("all")
+            y, t, x = ch / 2, max(2, px(4)), xof(shown[0])
+            cv.create_line(pad, y, cw - pad, y, fill=TRACK, width=t, capstyle="round")
+            cv.create_line(pad, y, x, y, fill=ACCENT, width=t, capstyle="round")
+            cv.create_image(x, y, image=images["knob"])
+
+        def drag(e, glide=False):
+            v = round(lo + min(1, max(0, (e.x - pad) / (cw - 2 * pad))) * (hi - lo))
+            cfg[key] = v
+            val.config(text=f"{v} {unit}")
+            a = shown[0]
+
+            def step(t):
+                shown[0] = a + (v - a) * t
+                draw()
+            if glide:
+                animate(("slider", key), 180, step)  # click on the track: knob glides there
+            else:
+                gen[("slider", key)] = gen.get(("slider", key), 0) + 1  # dragging: follow exactly
+                step(1)
+        cv.bind("<Button-1>", lambda e: drag(e, True))
+        cv.bind("<B1-Motion>", drag)
+        cv.bind("<ButtonRelease-1>", lambda e: engine.save())
+        draw()
+
+    def dropdown(parent, title):
+        hdr = tk.Label(parent, text="\u25b8  " + title, font=F_B, bg=PANEL, fg=MUTED, cursor="hand2")
+        hdr.pack(anchor="w", pady=(px(10), 0))
+        holder = tk.Frame(parent, bg=PANEL, height=1)
+        holder.pack_propagate(False)  # we animate its height to slide the contents open
+        inner = tk.Frame(holder, bg=PANEL)
+        inner.pack(fill="x")
+        is_open = [False]
+        hover_fg(hdr, MUTED, TEXT, lambda: is_open[0])
+
+        def flip(_=None):
+            is_open[0] = not is_open[0]
+            hdr.config(text=("\u25be  " if is_open[0] else "\u25b8  ") + title, fg=TEXT)
+            if is_open[0] and not holder.winfo_ismapped():
+                holder.config(height=1)
+                holder.pack(fill="x", after=hdr)
+            root.update_idletasks()
+            h0, h1 = holder.winfo_height(), inner.winfo_reqheight() if is_open[0] else 1
+
+            def done():
+                if not is_open[0]:
+                    holder.pack_forget()
+            animate(("dropdown", title), 240, lambda t: holder.config(height=max(1, int(h0 + (h1 - h0) * t))),
+                    done)
+        hdr.bind("<Button-1>", flip)
+        return inner
+
+    # -- Settings page
+    sp = add_tab("Settings")
+    c = setting(sp, "Auto-run", "Press and hold W once. Clam Macro double-taps it for you, so you "
+                "start running straight away.", "autorun")
+    timing = dropdown(c, "Double-tap timing")
+    slider(timing, "First tap length", "ms", "tap_hold")
+    slider(timing, "Time until second press", "ms", "tap_gap")
+    c = setting(sp, "Auto-clicker", "Hold M1 to keep attacking. A single click also sends a quick "
+                "burst, so laggy clicks still land.", "autoclick")
+    slider(c, "Clicks per second", "", "cps")
+    slider(c, "Clicks per single click", "", "burst")
+    tk.Frame(c, bg=BORDER, height=1).pack(fill="x", pady=(px(16), px(12)))
+    qrow = tk.Frame(c, bg=PANEL)
+    qrow.pack(fill="x")
+    tk.Label(qrow, text="Hold dash", font=F_B, bg=PANEL, fg=TEXT).pack(side="left")
+    toggle(qrow, "q_click").pack(side="right")
+    tk.Label(c, text="While you hold Q, it presses Q over and over at the speed above, with no burst.",
+             font=F_S, bg=PANEL, fg=MUTED, justify="left",
+             wraplength=px(W - 90)).pack(anchor="w", pady=(px(4), 0))
+    setting(sp, "Only in Roblox", "Ignore everything unless the Roblox window is focused. Turn off "
+            "only if your game isn't detected.", "only_roblox")
+
+    # -- Keybinds page
+    kp = add_tab("Keybinds")
+    tk.Label(kp, text="Click a slot, then press the key you want to fire it.",
+             font=F_B, bg=BG, fg=TEXT).pack(anchor="w")
+    tk.Label(kp, text="Esc cancels  \u00b7  Backspace or right-click clears  \u00b7  "
+             "Mouse side buttons work too", font=F_S, bg=BG, fg=MUTED).pack(anchor="w", pady=(px(2), px(12)))
+    grid = tk.Frame(kp, bg=BG)
+    grid.pack(fill="x")
+    grid.columnconfigure(0, weight=1, uniform="c")
+    grid.columnconfigure(1, weight=1, uniform="c")
+    slots = {}
+
+    def click_slot(d):
+        engine.capture = None if engine.capture == d else d
+        refresh_slots()
+
+    def clear_slot(d):
+        engine.capture = None
+        engine.set_bind(d, None)
+        refresh_slots()
+
+    def flash(d):  # a bind was just set: the badge pops green and fades back
+        badge = slots[d]["badge"]
+        animate(("flash", d), 700, lambda t: badge.config(bg=mix(GREEN, BG, t), fg=mix(BG, ACCENT, t)))
+
+    for i, d in enumerate(DIGITS):
+        f = rounded(grid)
+        f.config(cursor="hand2")
+        f.grid(row=i % 5, column=i // 5, sticky="ew", padx=(0 if i < 5 else px(5), px(5) if i < 5 else 0),
+               pady=(0, px(10)))
+        badge = tk.Label(f, text=d, font=(F + " Semibold", 14), bg=BG, fg=ACCENT, width=2)
+        badge.pack(side="left", padx=px(12), pady=px(12), ipady=px(2))
+        col = tk.Frame(f, bg=PANEL)
+        col.pack(side="left", fill="x", expand=True)
+        sub = tk.Label(col, text=f"Slot {d}", font=F_S, bg=PANEL, fg=MUTED)
+        sub.pack(anchor="w")
+        name = tk.Label(col, text="", font=F_H, bg=PANEL, fg=TEXT)
+        name.pack(anchor="w")
+        parts = (f, col, sub, name)
+        for wdg in parts + (badge,) + tuple(c for c, _ in f.corners):
+            wdg.bind("<Button-1>", lambda e, d=d: click_slot(d))
+            wdg.bind("<Button-3>", lambda e, d=d: clear_slot(d))
+            wdg.bind("<Enter>", lambda e, f=f, p=parts: set_card_bg(f, p, True))
+            wdg.bind("<Leave>", lambda e, f=f, p=parts: set_card_bg(f, p, False))
+        slots[d] = {"name": name, "badge": badge}
+
+    def refresh_slots():
+        for d, s in slots.items():
+            b = cfg["binds"].get(d)
+            if engine.capture != d:
+                s["badge"].config(bg=BG, fg=ACCENT)
+                s["name"].config(text=b["name"] if b else "Not set", fg=TEXT if b else MUTED)
+            else:
+                s["name"].config(text="Press a key\u2026")
+
+    clear_all = tk.Label(kp, text="Clear all", font=F_B, bg=BG, fg=MUTED, cursor="hand2")
+    clear_all.pack(anchor="e")
+    hover_fg(clear_all, MUTED, RED)
+
+    def do_clear_all(_):
+        engine.capture = None
+        engine.cfg["binds"] = {}
+        engine.rebuild()
+        engine.save()
+        refresh_slots()
+    clear_all.bind("<Button-1>", do_clear_all)
+
+    tk.Label(root, text="F5 show / hide  \u00b7  F6 auto features on / off  \u00b7  X keeps it in the tray",
+             font=F_S, bg=BG, fg="#4a5060").pack(pady=(0, px(2)))
+    upd = tk.Label(root, text=f"v{VERSION}", font=F_S, bg=BG, fg=MUTED)
+    upd.pack(pady=(0, px(10)))
+
+    # -- show / hide / quit
+    came_from = [None]  # window F5 opened the menu from, to return to on hide
+    told = [False]      # tray balloon shown once per launch
+
+    def mine():
+        return user32.GetParent(root.winfo_id())
+
+    def hide(back_to_game):
+        if back_to_game:  # hand focus back ourselves rather than leave it to Windows
+            back = came_from[0] if came_from[0] and user32.IsWindow(came_from[0]) \
+                else user32.FindWindowW(None, "Roblox")
+            if back:
+                bring_to_front(back)
+        fade(0.0, root.withdraw)  # off screen and off the taskbar; hooks keep running
+
+    def show_menu(fg=None):
+        if fg and fg != mine():
+            came_from[0] = fg
+        if root.state() != "normal":
+            root.attributes("-alpha", 0.0)
+            root.deiconify()
+        bring_to_front(mine())
+        root.focus_force()
+        fade(1.0)
+
+    def quit_app():
+        engine.release_all()
+        if tray:
+            tray.remove()
+        root.destroy()
+
+    def on_close():
+        if not (tray and tray.ok):  # no tray icon to come back from: really quit
+            quit_app()
+            return
+        hide(False)
+        if not told[0]:
+            told[0] = True
+            tray.balloon("Still running in the tray, so your keybinds keep working. "
+                         "F5 opens it again. Right-click the tray icon to quit.")
+
+    # -- updates: the label is the button; network work runs on a thread, results come back via upd_q
+    upd_q, offer, busy = queue.Queue(), [None], [False]
+
+    upd_col = [MUTED]
+
+    def upd_show(text, col=MUTED, clickable=True):
+        upd_col[0] = col
+        upd.config(text=f"v{VERSION}  \u00b7  {text}", fg=col, cursor="hand2" if clickable else "")
+
+    def upd_work(fn, *args):
+        busy[0] = True
+
+        def run():
+            try:
+                upd_q.put((fn.__name__, fn(*args)))
+            except Exception as ex:  # no internet, GitHub down, bad download...
+                log(traceback.format_exc())
+                upd_q.put(("error", ex))
+        threading.Thread(target=run, daemon=True).start()
+
+    def upd_click(_=None):
+        if busy[0] or not (REPO and FROZEN):
+            return
+        if offer[0]:
+            upd_show(f"Downloading v{offer[0][0]}\u2026", ACCENT, False)
+            upd_work(install_update, offer[0][1])
+        else:
+            upd_show("Checking\u2026", MUTED, False)
+            upd_work(latest_release)
+
+    def upd_result(kind, val, quiet=False):
+        busy[0] = False
+        if kind == "latest_release":
+            if val and version_tuple(val[0]) > version_tuple(VERSION):
+                offer[0] = val
+                upd_show(f"Update to v{val[0]} available - click to install", GREEN)
+            elif not quiet:
+                upd_show("Up to date")
+        elif kind == "install_update":
+            upd_show("Restarting\u2026", GREEN, False)
+            restart_updated()
+            quit_app()
+        elif not quiet:
+            upd_show("Update failed - check your internet" if offer[0] else
+                     "Couldn't check for updates", RED)
+
+    upd.bind("<Button-1>", upd_click)
+    upd.bind("<Enter>", lambda e: upd.config(fg=TEXT) if str(upd.cget("cursor")) else None)
+    upd.bind("<Leave>", lambda e: upd.config(fg=upd_col[0]))
+    if REPO and FROZEN:
+        upd_show("Check for updates")
+        upd_work(latest_release)  # quiet check at start
+        startup_check = [True]
+    else:
+        startup_check = [False]
+        upd.config(text=f"v{VERSION}" + ("" if FROZEN else "  \u00b7  updates work in the .exe"))
+
+    def tick():
+        while True:
+            try:
+                kind, val = upd_q.get_nowait()
+            except queue.Empty:
+                break
+            upd_result(kind, val, quiet=startup_check[0])
+            startup_check[0] = False
+        while True:
+            try:
+                d, b = engine.captured.get_nowait()
+            except queue.Empty:
+                break
+            if b is not False:
+                engine.set_bind(d, b)
+            refresh_slots()
+            if b:
+                flash(d)
+        while True:  # F5, tray clicks, second launches
+            try:
+                kind, fg = engine.ui_events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "quit":
+                quit_app()
+                return
+            # F5 hides only if the menu is on screen with focus (a minimized window can stay "active")
+            if kind == "f5" and fg == mine() and root.state() == "normal":
+                hide(True)
+            else:
+                show_menu(fg)
+
+        now = time.perf_counter()
+        slow, fast = (math.sin(now * 3) + 1) / 2, (math.sin(now * 8) + 1) / 2
+        if engine.capture in slots:  # the slot waiting for a key pulses
+            s = slots[engine.capture]
+            s["badge"].config(bg=mix(BG, ACCENT, 0.12 + 0.3 * fast), fg=ACCENT)
+            s["name"].config(fg=mix(MUTED, ACCENT, fast))
+
+        mark, col, pulse = "\u25cf", MUTED, None
+        if engine.hook_error:
+            text, col = "Input hook failed - try Run as administrator", RED
+        elif not engine.enabled:
+            text, col = "Auto features OFF (keybinds still on) - F6", RED
+        elif engine.capture is not None:
+            text, col, pulse = "Listening for a key\u2026", ACCENT, fast
+        elif engine.chat:
+            text, col = "Paused while chatting (Enter / Esc)", AMBER
+        elif not cfg["only_roblox"]:
+            text, col, pulse = "Active everywhere", GREEN, slow
+        elif engine.focused():
+            text, col, pulse = "Active in Roblox", GREEN, slow
+        else:
+            text, mark = "Waiting for Roblox window", "\u25cb"
+        status.config(text=text, fg=col)
+        dot.config(text=mark, fg=col if pulse is None else mix(mix(col, BG, 0.65), col, pulse))
+        root.after(40, tick)
+
+    show("Settings")
+    refresh_slots()
+    tick()
+    root.update_idletasks()
+    try:  # dark title bar on Windows 10/11
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(mine(), 20, ctypes.byref(ctypes.c_int(1)), 4)
+    except (AttributeError, OSError):
+        pass
+    root.after(30, lambda: fade(1.0))
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    root.mainloop()
+
+
+# ---- self-test (logic only: injects nothing) --------------------------------
+def selftest():
+    import tempfile
+    out, beeps = [], []
+    focus, own = [True], [False]
+    tmp = os.path.join(tempfile.mkdtemp(), "s.json")
+    e = Engine(cfg=load_cfg(tmp), send_key=lambda vk, up=False: out.append((vk, "u" if up else "d")),
+               send_mouse=lambda d: out.append(("M", "d" if d else "u")),
+               focused=lambda: focus[0], own=lambda: own[0], cfg_path=tmp,
+               beep=lambda on: beeps.append(on))
+    W_, D, U = VK_W, "d", "u"
+
+    # auto-run: one press -> down, up, down(held); repeats swallowed; release -> up
+    e.cfg.update(autorun=True, tap_hold=15, tap_gap=15)
+    assert e.on_key(VK_W, 17, 0, True) and e.on_key(VK_W, 17, 0, True)
+    time.sleep(0.12)
+    assert out == [(W_, D), (W_, U), (W_, D)], out
+    assert e.on_key(VK_W, 17, 0, False) and out[-1] == (W_, U) and not e.w_active
+    # quick tap released mid-sequence still ends released
+    out.clear()
+    e.on_key(VK_W, 17, 0, True); e.on_key(VK_W, 17, 0, False)
+    time.sleep(0.12)
+    assert out == [(W_, D), (W_, U), (W_, D), (W_, U)] and not e.w_active, out
+    # autorun off -> W passes through untouched
+    out.clear(); e.cfg["autorun"] = False
+    assert not e.on_key(VK_W, 17, 0, True) and not e.on_key(VK_W, 17, 0, False) and out == []
+
+    # capture: L -> slot 7; Esc cancels; Backspace clears
+    e.capture = "7"
+    assert e.on_key(0x4C, 0x26, 0, True)
+    d, b = e.captured.get_nowait()
+    assert d == "7" and b["src"] == "k76" and b["name"] == "L" and e.capture is None, b
+    e.set_bind(d, b)
+    e.capture = "3"; e.on_key(VK_ESCAPE, 1, 0, True)
+    assert e.captured.get_nowait() == ("3", False)
+    e.capture = "3"; e.on_key(VK_BACK, 14, 0, True)
+    assert e.captured.get_nowait() == ("3", None)
+
+    # remap: L fires 7, repeats swallowed, release always sent even after focus loss
+    out.clear()
+    assert e.on_key(0x4C, 0x26, 0, True) and e.on_key(0x4C, 0x26, 0, True)
+    focus[0] = False
+    assert e.on_key(0x4C, 0x26, 0, False)
+    assert out == [(0x37, D), (0x37, U)], out
+    out.clear()
+    assert not e.on_key(0x4C, 0x26, 0, True) and out == []  # not in Roblox -> untouched
+    e.on_key(0x4C, 0x26, 0, False)
+    focus[0] = True
+
+    # rebinding the same key to another slot moves it
+    e.set_bind("2", {"src": "k76", "name": "L"})
+    assert list(e.cfg["binds"]) == ["2"]
+
+    # chat: '/' pauses binds until Enter
+    out.clear()
+    assert not e.on_key(VK_SLASH, 53, 0, True) and e.chat
+    assert not e.on_key(0x4C, 0x26, 0, True) and out == []
+    e.on_key(0x4C, 0x26, 0, False)
+    e.on_key(VK_RETURN, 28, 0, True)
+    assert not e.chat
+
+    # mouse side button bind
+    e.set_bind("5", {"src": "m1", "name": "Mouse 4"})
+    out.clear()
+    assert e.on_mouse(WM_XBUTTONDOWN, 1) and e.on_mouse(WM_XBUTTONUP, 1)
+    assert out == [(0x35, D), (0x35, U)], out
+
+    # auto-clicker: a tap sends a burst of 3 and blocks the physical click
+    e.cfg.update(autoclick=True, burst=3, cps=30)
+    threading.Thread(target=e.clicker_loop, daemon=True).start()
+    out.clear()
+    assert e.on_mouse(WM_LBUTTONDOWN, 0) and e.on_mouse(WM_LBUTTONUP, 0)
+    time.sleep(0.4)
+    assert out.count(("M", D)) == 3 and out.count(("M", U)) == 3, out
+    # holding keeps clicking
+    out.clear()
+    e.on_mouse(WM_LBUTTONDOWN, 0); time.sleep(0.4); e.on_mouse(WM_LBUTTONUP, 0); time.sleep(0.1)
+    assert out.count(("M", D)) >= 8 and out[-1] == ("M", U), len(out)
+    # autoclick off -> clicks pass through
+    e.cfg["autoclick"] = False
+    assert not e.on_mouse(WM_LBUTTONDOWN, 0) and not e.on_mouse(WM_LBUTTONUP, 0)
+
+    # hold Q: spams Q taps at cps while held, no burst, no mouse clicks, works with the M1 clicker off
+    QS = 0x10
+    assert not e.on_key(VK_Q, QS, 0, True) and not e.on_key(VK_Q, QS, 0, False)  # off -> Q passes
+    e.cfg.update(q_click=True, cps=20, burst=6)
+    out.clear()
+    assert e.on_key(VK_Q, QS, 0, True)
+    time.sleep(0.02)
+    assert e.on_key(VK_Q, QS, 0, False)  # a quick tap: one Q press, not a burst of 6
+    time.sleep(0.25)
+    assert out == [(VK_Q, D), (VK_Q, U)], out
+    out.clear()
+    e.on_key(VK_Q, QS, 0, True)
+    for _ in range(10):  # auto-repeat while held
+        assert e.on_key(VK_Q, QS, 0, True)
+        time.sleep(0.05)
+    e.on_key(VK_Q, QS, 0, False)
+    time.sleep(0.1)
+    n = out.count((VK_Q, D))
+    assert 8 <= n <= 13 and out.count((VK_Q, U)) == n and out[-1] == (VK_Q, U), (n, out[-3:])
+    assert not any(ev[0] == "M" for ev in out) and not e.q_held, out
+    # chat and slot binds win over hold-Q
+    e.chat = True
+    assert not e.on_key(VK_Q, QS, 0, True) and not e.on_key(VK_Q, QS, 0, False)
+    e.chat = False
+    e.set_bind("9", {"src": "k81", "name": "Q"})
+    out.clear()
+    assert e.on_key(VK_Q, QS, 0, True) and e.on_key(VK_Q, QS, 0, False)
+    time.sleep(0.1)
+    assert out == [(0x39, D), (0x39, U)], out
+    e.set_bind("9", None)
+    e.cfg["q_click"] = False
+
+    # auto-run timing: first tap length and wait before the second press are separate
+    stamps = []
+    e2 = Engine(cfg=load_cfg(tmp + "2"), send_key=lambda vk, up=False: stamps.append(time.monotonic()),
+                focused=lambda: True, own=lambda: False, cfg_path=tmp + "2", beep=lambda on: None)
+    e2.cfg.update(autorun=True, tap_hold=80, tap_gap=15)
+    e2.on_key(VK_W, 17, 0, True)
+    time.sleep(0.2)
+    hold, gap = stamps[1] - stamps[0], stamps[2] - stamps[1]
+    assert 0.07 <= hold < 0.13 and gap < 0.06, (hold, gap)
+    e2.on_key(VK_W, 17, 0, False)
+
+    # F6: auto features off/on with a beep; holding F6 doesn't flip it again; keybinds keep working
+    assert e.on_key(VK_F6, 64, 0, True) and not e.enabled and beeps == [False]
+    assert e.on_key(VK_F6, 64, 0, True) and not e.enabled  # auto-repeat
+    assert e.on_key(VK_F6, 64, 0, False)
+    out.clear()
+    assert e.on_key(0x4C, 0x26, 0, True) and e.on_key(0x4C, 0x26, 0, False)  # L bound to 2 still fires
+    assert out == [(0x32, D), (0x32, U)], out
+    out.clear()
+    e.cfg.update(autorun=True, autoclick=True, q_click=True)
+    assert not e.on_key(VK_W, 17, 0, True) and not e.on_key(VK_W, 17, 0, False)
+    assert not e.on_key(VK_Q, 0x10, 0, True) and not e.on_key(VK_Q, 0x10, 0, False)
+    assert not e.on_mouse(WM_LBUTTONDOWN, 0) and not e.on_mouse(WM_LBUTTONUP, 0)
+    time.sleep(0.1)
+    assert out == [], out
+    e.cfg.update(autoclick=False, q_click=False)
+    e.on_key(VK_F6, 64, 0, True); e.on_key(VK_F6, 64, 0, False)
+    assert e.enabled and beeps == [False, True]
+    e.cfg["autorun"] = False
+
+    # F5: one UI event per press (carrying the focused window), none for auto-repeat
+    e.on_key(VK_F5, 63, 0, True); e.on_key(VK_F5, 63, 0, True); e.on_key(VK_F5, 63, 0, False)
+    e.on_key(VK_F5, 63, 0, True); e.on_key(VK_F5, 63, 0, False)
+    assert e.ui_events.qsize() == 2, e.ui_events.qsize()
+    assert e.ui_events.get_nowait()[0] == "f5" and e.ui_events.get_nowait()[0] == "f5"
+    # updater: version compare, and download-and-swap using local file:// "downloads"
+    import pathlib
+    import tempfile
+    assert version_tuple("v1.10.0") > version_tuple("1.9.3") > version_tuple("1.9") and version_tuple("x") == ()
+    tmpd = tempfile.mkdtemp()
+    exe, good, bad = (os.path.join(tmpd, n) for n in ("app.exe", "good.bin", "bad.bin"))
+    for path, data in ((exe, b"MZold" * 300_000), (good, b"MZnew" * 300_000), (bad, b"<html>nope")):
+        with open(path, "wb") as f:
+            f.write(data)
+    try:
+        install_update(pathlib.Path(bad).as_uri(), exe)
+        raise AssertionError("bad download accepted")
+    except ValueError:
+        pass
+    assert open(exe, "rb").read(5) == b"MZold" and not os.path.exists(exe + ".new")
+    install_update(pathlib.Path(good).as_uri(), exe)
+    assert open(exe, "rb").read(5) == b"MZnew" and open(exe + ".old", "rb").read(5) == b"MZold"
+    install_update(pathlib.Path(good).as_uri(), exe)  # a second update replaces the stale .old
+    shutil.rmtree(tmpd, ignore_errors=True)
+
+    # F5/F6 stay hotkeys during capture, never bound
+    e.capture = "4"
+    e.on_key(VK_F5, 63, 0, True); e.on_key(VK_F5, 63, 0, False)
+    assert e.capture == "4" and e.captured.empty()
+    e.capture = None
+    e.ui_events.get_nowait()
+
+    # the single old timing carries over to both new ones
+    with open(tmp + "3", "w") as f:
+        json.dump({"tap_ms": 55}, f)
+    c3 = load_cfg(tmp + "3")
+    assert c3["tap_hold"] == 55 and c3["tap_gap"] == 55, c3
+
+    # settings round-trip + bad file tolerated
+    c2 = load_cfg(tmp)
+    assert c2["binds"]["2"]["name"] == "L" and c2["binds"]["5"]["src"] == "m1", c2
+    with open(tmp, "w") as f:
+        f.write("{not json")
+    assert load_cfg(tmp)["cps"] == DEFAULTS["cps"]
+    assert key_name(0x4C, 0x26, 0) == "L"
+    print("selftest OK")
+
+
+def main():
+    if sys.platform != "win32":
+        sys.exit("Clam Macro runs on Windows only.")
+    if "--selftest" in sys.argv:
+        selftest()
+        return
+    # after an update the old copy is still closing: wait for it instead of opening it
+    deadline = time.time() + (20 if "--updated" in sys.argv else 0)
+    while True:
+        ctypes.set_last_error(0)
+        mutex = kernel32.CreateMutexW(None, False, "ClamMacroSingleInstance")
+        if ctypes.get_last_error() != 183 or time.time() > deadline:  # 183: already exists
+            break
+        kernel32.CloseHandle(mutex)
+        time.sleep(0.25)
+    if ctypes.get_last_error() == 183:  # two copies = double inputs
+        hwnd = user32.FindWindowW(TRAY_CLASS, None)
+        if hwnd:  # running (maybe hidden in the tray): open that window instead
+            user32.AllowSetForegroundWindow(0xFFFFFFFF)  # ASFW_ANY: let it take focus
+            user32.PostMessageW(hwnd, WM_SHOW_EXISTING, 0, 0)
+        else:
+            user32.MessageBoxW(None, "Clam Macro is already running.", "Clam Macro", 0x40)
+        return
+    if FROZEN:
+        try:
+            os.remove(sys.executable + ".old")  # the copy an update replaced
+        except OSError:
+            pass
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ClamMacro")
+    except (AttributeError, OSError):
+        pass
+    engine = Engine()
+    tray = Tray(engine, resource("assets/clam.ico"))
+    engine.on_toggle = tray.update
+    started = threading.Event()
+    threading.Thread(target=engine.hook_loop, args=(started, tray), daemon=True).start()
+    threading.Thread(target=engine.clicker_loop, daemon=True).start()
+    started.wait(2)
+    try:
+        run_ui(engine, tray)
+    except Exception:
+        log(traceback.format_exc())
+        raise
+    finally:
+        engine.release_all()
+        tray.remove()  # os._exit skips cleanup; don't leave a ghost icon
+    os._exit(0)  # stop the daemon hook threads immediately
+
+
+if __name__ == "__main__":
+    main()
