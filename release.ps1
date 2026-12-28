@@ -3,7 +3,8 @@
 #   2. powershell -ExecutionPolicy Bypass -File .\release.ps1 [-Notes "what changed"]
 # Needs: Python + PyInstaller, git, and the GitHub CLI logged in (gh auth login).
 param([string]$Notes = '')
-$ErrorActionPreference = 'Stop'
+# native tools report through exit codes below; 'Stop' would make PowerShell 5.1 die on their stderr
+$ErrorActionPreference = 'Continue'
 Set-Location $PSScriptRoot
 
 $v = (Select-String -Path clam_macro.py -Pattern '^VERSION = "([\d.]+)"').Matches[0].Groups[1].Value
