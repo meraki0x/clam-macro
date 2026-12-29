@@ -5,6 +5,7 @@ Settings : Auto-run      one W press -> quick double-tap of W, keeps running whi
            Hold Q        presses Q repeatedly at the same speed while Q is held (no burst)
 Keybinds : click a slot (1-0), then press any key or mouse side button for it.
 Hotkeys  : F5 shows the menu (or hides it if it has focus), F6 turns the auto features on/off (keybinds stay on).
+           Both can be changed in the More tab.
 Tray     : closing the window keeps it running in the tray; right-click the icon to quit.
            Launching it again (e.g. from Windows search) opens the running copy.
 
@@ -39,7 +40,8 @@ VK_W, VK_ESCAPE, VK_RETURN, VK_BACK, VK_DELETE, VK_SLASH = 0x57, 0x1B, 0x0D, 0x0
 VK_Q = 0x51  # hold Q = auto-click
 VK_AFK = 0xDD  # "]": default anti-AFK tap, unbound in most games
 AFK_SECS, AFK_QUIET = 14 * 60, 3.0  # Roblox kicks after 20 min idle; wait for 3 s of no input to flick
-VK_F5, VK_F6 = 0x74, 0x75  # F5 show/hide menu, F6 macro on/off (reserved: can't be bound)
+VK_F5, VK_F6 = 0x74, 0x75  # default hotkeys: show/hide menu, auto features on/off
+MANUAL_TAP = 0.4  # a W press this soon after a quick tap is your own double-tap: auto-run stays out
 TAG = 0xC1A4  # dwExtraInfo on everything we inject, so our hooks skip their own events
 DIGITS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
 
@@ -341,10 +343,11 @@ def beep(on):
 
 # ---- settings --------------------------------------------------------------
 DEFAULTS = {"autorun": False, "autoclick": False, "q_click": False, "only_roblox": True,
-            "tap_hold": 40, "tap_gap": 40, "cps": 15, "burst": 3, "binds": {},
+            "run_hold": 150, "tap_gap": 40, "cps": 15, "burst": 3, "binds": {},
             "anti_afk": False, "afk_vk": VK_AFK, "afk_name": "]",
-            "dot": True, "dot_x": 50, "dot_y": 2, "stat_check": True}
-LIMITS = {"afk_vk": (1, 254), "dot_x": (0, 100), "dot_y": (0, 100), "tap_hold": (10, 150), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
+            "dot": True, "dot_x": 50, "dot_y": 2, "stat_check": True,
+            "menu_vk": VK_F5, "menu_name": "F5", "toggle_vk": VK_F6, "toggle_name": "F6"}
+LIMITS = {"afk_vk": (1, 254), "menu_vk": (1, 254), "toggle_vk": (1, 254), "dot_x": (0, 100), "dot_y": (0, 100), "run_hold": (100, 300), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
 
 
 def load_cfg(path=None):
@@ -356,9 +359,6 @@ def load_cfg(path=None):
         data = {}
     if not isinstance(data, dict):
         data = {}
-    if type(data.get("tap_ms")) is int:  # v2 had one timing; carry it over to both new ones
-        data.setdefault("tap_hold", data["tap_ms"])
-        data.setdefault("tap_gap", data["tap_ms"])
     for k, default in DEFAULTS.items():
         if type(data.get(k)) is type(default):
             cfg[k] = data[k]
@@ -400,7 +400,9 @@ class Engine:
         self.capture = None              # slot digit waiting for a key, set by the UI
         self.captured = queue.Queue()    # (digit, bind | None=clear | False=cancel) for the UI
         self.held = {}                   # source -> digit vk we are holding down for it
-        self.w_phys = self.w_active = self.w_seq = False
+        self.w_phys = False              # W physically down
+        self.w_press = 0                 # counts W presses, so an old timer can't act on a new press
+        self.w_down_at = self.w_last_tap = 0.0
         self.m1 = self.m1_blocked = False
         self.q_held = False              # Q held down for the hold-Q clicker
         self.pending = 0
@@ -447,12 +449,12 @@ class Engine:
     # -- keyboard
     def on_key(self, vk, scan, ext, down):
         """Return True to block the physical key."""
-        if vk in (VK_F5, VK_F6):  # global hotkeys: work anywhere, even with the macro off
+        if vk in (self.cfg["menu_vk"], self.cfg["toggle_vk"]):  # global hotkeys: work anywhere
             if not down:
                 self.hot_held.discard(vk)
             elif vk not in self.hot_held:
                 self.hot_held.add(vk)
-                if vk == VK_F6:
+                if vk == self.cfg["toggle_vk"]:
                     self.toggle_enabled()
                 else:
                     self.ui_events.put(("f5", user32.GetForegroundWindow()))
@@ -474,7 +476,9 @@ class Engine:
             if vk == VK_Q and self.q_held:
                 self.q_held = False
                 return True
-            return vk == VK_W and self._w_up()
+            if vk == VK_W:
+                self._w_up()
+            return False
         if not self.in_game():
             return False
         if self.chat:
@@ -494,7 +498,7 @@ class Engine:
             return False
         if vk == VK_W and self.cfg["autorun"]:
             self._w_down()
-            return True
+            return False  # the real W always reaches the game
         if vk == VK_Q and self.cfg["q_click"]:  # the real Q is held back; the clicker sends Q taps
             if not self.q_held:
                 self.q_held = True
@@ -502,37 +506,38 @@ class Engine:
             return True
         return False
 
-    # -- auto-run: physical W is blocked; we send down, up, down(held) with real gaps
+    # -- auto-run: the real W always goes through. Still held after a normal tap's length? Then we
+    #    add the release and second press, so a hold becomes a double-tap. A press right after a
+    #    quick tap is your own double-tap, and we add nothing.
     def _w_down(self):
+        now = time.monotonic()
         with self.lock:
-            self.w_phys = True
-            if self.w_active:
+            if self.w_phys:  # auto-repeat
                 return
-            self.w_active = self.w_seq = True
-        threading.Thread(target=self._w_sequence, daemon=True).start()
+            self.w_phys, self.w_down_at = True, now
+            self.w_press += 1
+            press = self.w_press
+            manual = now - self.w_last_tap < MANUAL_TAP
+        if not manual:
+            threading.Thread(target=self._w_sequence, args=(press,), daemon=True).start()
 
-    def _w_sequence(self):
-        # both waits must span game frames or the game never sees the first tap
-        self.send_key(VK_W)
-        time.sleep(self.cfg["tap_hold"] / 1000)
-        self.send_key(VK_W, True)
-        time.sleep(self.cfg["tap_gap"] / 1000)
-        self.send_key(VK_W)
+    def _w_sequence(self, press):
+        time.sleep(self.cfg["run_hold"] / 1000)
         with self.lock:
-            self.w_seq = False
-            if not self.w_phys:  # let go during the sequence
-                self.send_key(VK_W, True)
-                self.w_active = False
+            if not (self.w_phys and self.w_press == press):  # it was just a tap
+                return
+            self.send_key(VK_W, True)
+        time.sleep(self.cfg["tap_gap"] / 1000)  # must span a game frame or the game sees one press
+        with self.lock:
+            if self.w_phys and self.w_press == press:  # let go in the gap: don't press it again
+                self.send_key(VK_W)
 
     def _w_up(self):
+        now = time.monotonic()
         with self.lock:
-            if not self.w_active:
-                return False
+            if self.w_phys and now - self.w_down_at < self.cfg["run_hold"] / 1000:
+                self.w_last_tap = now
             self.w_phys = False
-            if not self.w_seq:
-                self.send_key(VK_W, True)
-                self.w_active = False
-        return True
 
     # -- mouse
     def on_mouse(self, msg, xbtn):
@@ -638,9 +643,7 @@ class Engine:
             self.send_key(tgt, True)
         self.held.clear()
         with self.lock:
-            if self.w_active and not self.w_seq:
-                self.send_key(VK_W, True)
-                self.w_active = False
+            self.w_press += 1  # cancel a pending auto-run double-tap
         self.pending, self.m1, self.q_held = 0, False, False
 
     # -- raw hook callbacks
@@ -775,8 +778,9 @@ class Tray:
 
     def _menu(self):
         m = user32.CreatePopupMenu()
-        user32.AppendMenuW(m, 0, 1, "Open Clam Macro\tF5")
-        user32.AppendMenuW(m, 0x8 if self.engine.enabled else 0, 2, "Auto features on\tF6")  # MF_CHECKED
+        c = self.engine.cfg
+        user32.AppendMenuW(m, 0, 1, "Open Clam Macro\t" + c["menu_name"])
+        user32.AppendMenuW(m, 0x8 if self.engine.enabled else 0, 2, "Auto features on\t" + c["toggle_name"])
         user32.AppendMenuW(m, 0x800, 0, None)  # MF_SEPARATOR
         user32.AppendMenuW(m, 0, 3, "Quit")
         pt = w.POINT()
@@ -794,7 +798,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "1.3.1"          # bump for every release; the tag is "v" + VERSION
+VERSION = "1.4.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -1117,10 +1121,10 @@ def run_ui(engine, tray=None):
 
     # -- Settings page
     sp = add_tab("Settings")
-    c = setting(sp, "Auto-run", "Press and hold W once. Clam Macro double-taps it for you, so you "
-                "start running straight away.", "autorun")
+    c = setting(sp, "Auto-run", "Hold W and Clam Macro double-taps it for you, so you start running. "
+                "Double-tapping W yourself still works normally.", "autorun")
     timing = dropdown(c, "Double-tap timing")
-    slider(timing, "First tap length", "ms", "tap_hold")
+    slider(timing, "Hold before it runs", "ms", "run_hold")
     slider(timing, "Time until second press", "ms", "tap_gap")
     c = setting(sp, "Auto-clicker", "Hold M1 to keep attacking. A single click also sends a quick "
                 "burst, so laggy clicks still land.", "autoclick")
@@ -1184,7 +1188,10 @@ def run_ui(engine, tray=None):
         slots[d] = {"name": name, "badge": badge}
 
     def refresh_slots():
-        afk_key.config(text="Press a key\u2026" if engine.capture == "afk" else cfg["afk_name"])
+        for which, btn in key_btns.items():
+            btn.config(text="Press a key\u2026" if engine.capture == which else cfg[which + "_name"])
+        hot_lbl.config(text=f"{cfg['menu_name']} show / hide  \u00b7  {cfg['toggle_name']} auto features "
+                       "on / off  \u00b7  X keeps it in the tray")
         for d, s in slots.items():
             b = cfg["binds"].get(d)
             if engine.capture != d:
@@ -1205,26 +1212,38 @@ def run_ui(engine, tray=None):
         refresh_slots()
     clear_all.bind("<Button-1>", do_clear_all)
 
-    tk.Label(root, text="F5 show / hide  \u00b7  F6 auto features on / off  \u00b7  X keeps it in the tray",
-             font=F_S, bg=BG, fg="#4a5060").pack(pady=(0, px(2)))
+    hot_lbl = tk.Label(root, text="", font=F_S, bg=BG, fg="#4a5060")  # filled in by refresh_slots
+    hot_lbl.pack(pady=(0, px(2)))
     upd = tk.Label(root, text=f"v{VERSION}", font=F_S, bg=BG, fg=MUTED)
     upd.pack(pady=(0, px(10)))
 
     # -- Anti-AFK page (own tab: Settings is already as tall as a 1080p screen)
     ap = add_tab("More")
+    key_btns = {}  # capture id -> its key button: "afk", "menu", "toggle"
+
+    def key_row(parent, label, which):
+        row = tk.Frame(parent, bg=PANEL)
+        row.pack(fill="x", pady=(px(12), 0))
+        tk.Label(row, text=label, font=F_B, bg=PANEL, fg=TEXT).pack(side="left")
+        btn = tk.Label(row, text="", font=F_B, bg=BG, fg=ACCENT, cursor="hand2", padx=px(12), pady=px(4))
+        btn.pack(side="right")
+        btn.bind("<Button-1>", lambda e: click_slot(which))
+        key_btns[which] = btn
     c = setting(ap, "On/off dot", "A small dot over Roblox: green when the auto features are on, red "
-                "when F6 has them off. It can't be clicked, so it never gets in the way.", "dot")
+                "when the on/off hotkey has them off. It can't be clicked, so it never gets in the way.", "dot")
     slider(c, "Left to right", "%", "dot_x")
     slider(c, "Top to bottom", "%", "dot_y")
     c = setting(ap, "Anti-AFK", "Stops the 20-minute idle kick. After 14 minutes with no input in Roblox "
                 "it taps a key. If you're tabbed out, it waits until you stop typing for 3 s, flicks "
                 "Roblox up for a split second, then puts your window back.", "anti_afk")
-    arow = tk.Frame(c, bg=PANEL)
-    arow.pack(fill="x", pady=(px(12), 0))
-    tk.Label(arow, text="Key it taps", font=F_B, bg=PANEL, fg=TEXT).pack(side="left")
-    afk_key = tk.Label(arow, text="", font=F_B, bg=BG, fg=ACCENT, cursor="hand2", padx=px(12), pady=px(4))
-    afk_key.pack(side="right")
-    afk_key.bind("<Button-1>", lambda e: click_slot("afk"))
+    key_row(c, "Key it taps", "afk")
+    c = card(ap)
+    tk.Label(c, text="Hotkeys", font=F_H, bg=PANEL, fg=TEXT).pack(anchor="w")
+    tk.Label(c, text="Click a key, then press the new one. They work anywhere, even with Roblox "
+             "in the background.", font=F_S, bg=PANEL, fg=MUTED, justify="left",
+             wraplength=px(W - 90)).pack(anchor="w", pady=(px(4), 0))
+    key_row(c, "Show / hide menu", "menu")
+    key_row(c, "Auto features on / off", "toggle")
 
     # -- the on/off dot: a click-through window that follows the Roblox window
     DOT, KEY = px(12), "#010203"  # KEY: colour made see-through
@@ -1326,7 +1345,7 @@ def run_ui(engine, tray=None):
         if not told[0]:
             told[0] = True
             tray.balloon("Still running in the tray, so your keybinds keep working. "
-                         "F5 opens it again. Right-click the tray icon to quit.")
+                         f"{cfg['menu_name']} opens it again. Right-click the tray icon to quit.")
 
     # -- updates: the label is the button; network work runs on a thread, results come back via upd_q
     upd_q, offer, busy = queue.Queue(), [None], [False]
@@ -1398,14 +1417,18 @@ def run_ui(engine, tray=None):
                 d, b = engine.captured.get_nowait()
             except queue.Empty:
                 break
-            if d == "afk":  # Esc / Backspace / a mouse button keep the old key
-                if b and b["src"].startswith("k"):
-                    cfg.update(afk_vk=int(b["src"][1:]), afk_name=b["name"])
+            if d in key_btns:  # Esc / Backspace / a mouse button keep the old key
+                other = {"menu": "toggle", "toggle": "menu"}.get(d)
+                vk = int(b["src"][1:]) if b and b["src"].startswith("k") else None
+                if vk and not (other and vk == cfg[other + "_vk"]):  # two hotkeys can't share a key
+                    cfg.update({d + "_vk": vk, d + "_name": b["name"]})
                     engine.save()
+                    if tray:
+                        tray.update()
             elif b is not False:
                 engine.set_bind(d, b)
             refresh_slots()
-            if b and d != "afk":
+            if b and d not in key_btns:
                 flash(d)
         while True:  # F5, tray clicks, second launches
             try:
@@ -1435,7 +1458,7 @@ def run_ui(engine, tray=None):
         if engine.hook_error:
             text, col = "Input hook failed - try Run as administrator", RED
         elif not engine.enabled:
-            text, col = "Auto features OFF (keybinds still on) - F6", RED
+            text, col = f"Auto features OFF (keybinds still on) - {cfg['toggle_name']}", RED
         elif engine.capture is not None:
             text, col, pulse = "Listening for a key\u2026", ACCENT, fast
         elif engine.chat:
@@ -1476,17 +1499,28 @@ def selftest():
                beep=lambda on: beeps.append(on))
     W_, D, U = VK_W, "d", "u"
 
-    # auto-run: one press -> down, up, down(held); repeats swallowed; release -> up
-    e.cfg.update(autorun=True, tap_hold=15, tap_gap=15)
-    assert e.on_key(VK_W, 17, 0, True) and e.on_key(VK_W, 17, 0, True)
-    time.sleep(0.12)
-    assert out == [(W_, D), (W_, U), (W_, D)], out
-    assert e.on_key(VK_W, 17, 0, False) and out[-1] == (W_, U) and not e.w_active
-    # quick tap released mid-sequence still ends released
+    # auto-run: real W passes through; a hold gets an added up + down after run_hold
+    e.cfg.update(autorun=True, run_hold=30, tap_gap=15)
+    assert not e.on_key(VK_W, 17, 0, True) and not e.on_key(VK_W, 17, 0, True)  # + auto-repeat
+    time.sleep(0.1)
+    assert out == [(W_, U), (W_, D)], out
+    assert not e.on_key(VK_W, 17, 0, False) and out == [(W_, U), (W_, D)]
+    # a quick tap adds nothing
     out.clear()
     e.on_key(VK_W, 17, 0, True); e.on_key(VK_W, 17, 0, False)
-    time.sleep(0.12)
-    assert out == [(W_, D), (W_, U), (W_, D), (W_, U)] and not e.w_active, out
+    time.sleep(0.1)
+    assert out == [], out
+    # ...and the second press of your own double-tap adds nothing, even if you keep holding
+    e.on_key(VK_W, 17, 0, True)
+    time.sleep(0.1)
+    assert out == [], out
+    e.on_key(VK_W, 17, 0, False)
+    # let go during the gap: the second press is never sent, so W can't stick
+    time.sleep(MANUAL_TAP + 0.05)
+    e.cfg.update(run_hold=20, tap_gap=100)
+    e.on_key(VK_W, 17, 0, True); time.sleep(0.05); e.on_key(VK_W, 17, 0, False)
+    time.sleep(0.15)
+    assert out == [(W_, U)], out
     # autorun off -> W passes through untouched
     out.clear(); e.cfg["autorun"] = False
     assert not e.on_key(VK_W, 17, 0, True) and not e.on_key(VK_W, 17, 0, False) and out == []
@@ -1582,10 +1616,11 @@ def selftest():
     stamps = []
     e2 = Engine(cfg=load_cfg(tmp + "2"), send_key=lambda vk, up=False: stamps.append(time.monotonic()),
                 focused=lambda: True, own=lambda: False, cfg_path=tmp + "2", beep=lambda on: None)
-    e2.cfg.update(autorun=True, tap_hold=80, tap_gap=15)
+    e2.cfg.update(autorun=True, run_hold=80, tap_gap=15)
+    t0 = time.monotonic()
     e2.on_key(VK_W, 17, 0, True)
     time.sleep(0.2)
-    hold, gap = stamps[1] - stamps[0], stamps[2] - stamps[1]
+    hold, gap = stamps[0] - t0, stamps[1] - stamps[0]
     assert 0.07 <= hold < 0.13 and gap < 0.06, (hold, gap)
     e2.on_key(VK_W, 17, 0, False)
 
@@ -1691,18 +1726,23 @@ def selftest():
     ImageDraw.Draw(scr).rectangle((400, 100, 800, 600), fill=(184, 184, 184))
     assert find_stats_panel(scr) is None
 
+    # hotkeys can be moved: F8 now toggles, F6 is an ordinary key again
+    e.cfg["toggle_vk"] = 0x77
+    was = e.enabled
+    assert not e.on_key(VK_F6, 64, 0, True) and e.enabled == was
+    e.on_key(VK_F6, 64, 0, False)
+    assert e.on_key(0x77, 66, 0, True) and e.enabled != was
+    e.on_key(0x77, 66, 0, False); e.on_key(0x77, 66, 0, True); e.on_key(0x77, 66, 0, False)
+    assert e.enabled == was
+    e.cfg["toggle_vk"] = VK_F6
+    beeps.clear()
+
     # F5/F6 stay hotkeys during capture, never bound
     e.capture = "4"
     e.on_key(VK_F5, 63, 0, True); e.on_key(VK_F5, 63, 0, False)
     assert e.capture == "4" and e.captured.empty()
     e.capture = None
     e.ui_events.get_nowait()
-
-    # the single old timing carries over to both new ones
-    with open(tmp + "3", "w") as f:
-        json.dump({"tap_ms": 55}, f)
-    c3 = load_cfg(tmp + "3")
-    assert c3["tap_hold"] == 55 and c3["tap_gap"] == 55, c3
 
     # settings round-trip + bad file tolerated
     c2 = load_cfg(tmp)
