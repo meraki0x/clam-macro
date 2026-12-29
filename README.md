@@ -7,6 +7,7 @@ Input helper for Roblox combat games (Windows).
 - **Hold dash:** hold Q to press Q over and over.
 - **Keybinds:** fire ability slots 1-0 from any key or mouse side button.
 - **Anti-AFK:** stops the 20-minute idle kick with one tap every 14 idle minutes. If you are tabbed out it waits for a pause in your typing, flicks Roblox up for a split second, and puts your window back.
+- **On/off dot:** a small dot over Roblox, green when the auto features are on and red when F6 has them off. Place it with two sliders in the More tab.
 - **F5** shows or hides the menu, **F6** turns the auto features on or off (keybinds stay on).
 - Closing the window keeps it running in the tray.
 

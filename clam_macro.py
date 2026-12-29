@@ -113,6 +113,10 @@ for fn, res, args in [
     ("BringWindowToTop", w.BOOL, [w.HWND]),
     ("IsWindow", w.BOOL, [w.HWND]),
     ("IsIconic", w.BOOL, [w.HWND]),
+    ("GetClientRect", w.BOOL, [w.HWND, ctypes.POINTER(w.RECT)]),
+    ("ClientToScreen", w.BOOL, [w.HWND, ctypes.POINTER(w.POINT)]),
+    ("GetWindowLongW", w.LONG, [w.HWND, ctypes.c_int]),
+    ("SetWindowLongW", w.LONG, [w.HWND, ctypes.c_int, w.LONG]),
     ("FindWindowW", w.HWND, [w.LPCWSTR, w.LPCWSTR]),
     ("RegisterClassW", w.ATOM, [ctypes.POINTER(WNDCLASSW)]),
     ("CreateWindowExW", w.HWND, [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, ctypes.c_int, ctypes.c_int,
@@ -208,6 +212,22 @@ def find_roblox():
     return user32.FindWindowW(None, "Roblox")
 
 
+def client_rect(hwnd):
+    """(left, top, width, height) of a window's inside on screen, or None if it's minimized."""
+    if not hwnd or user32.IsIconic(hwnd):
+        return None
+    r, p = w.RECT(), w.POINT(0, 0)
+    user32.GetClientRect(hwnd, ctypes.byref(r))
+    user32.ClientToScreen(hwnd, ctypes.byref(p))
+    return p.x, p.y, r.right, r.bottom
+
+
+def dot_pos(rect, x_pct, y_pct, size):
+    """Top-left of the status dot: 0 % puts it flush left/top, 100 % flush right/bottom."""
+    left, top, width, height = rect
+    return left + round((width - size) * x_pct / 100), top + round((height - size) * y_pct / 100)
+
+
 def flick(hwnd, tap):
     """Bring Roblox up for ~0.1 s, tap, and put the user's window back. False if focus was refused."""
     fg, was_min = user32.GetForegroundWindow(), user32.IsIconic(hwnd)
@@ -232,8 +252,9 @@ def beep(on):
 # ---- settings --------------------------------------------------------------
 DEFAULTS = {"autorun": False, "autoclick": False, "q_click": False, "only_roblox": True,
             "tap_hold": 40, "tap_gap": 40, "cps": 15, "burst": 3, "binds": {},
-            "anti_afk": False, "afk_vk": VK_AFK, "afk_name": "]"}
-LIMITS = {"afk_vk": (1, 254), "tap_hold": (10, 150), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
+            "anti_afk": False, "afk_vk": VK_AFK, "afk_name": "]",
+            "dot": True, "dot_x": 50, "dot_y": 2}
+LIMITS = {"afk_vk": (1, 254), "dot_x": (0, 100), "dot_y": (0, 100), "tap_hold": (10, 150), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
 
 
 def load_cfg(path=None):
@@ -683,7 +704,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "1.1.1"          # bump for every release; the tag is "v" + VERSION
+VERSION = "1.2.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -1100,7 +1121,11 @@ def run_ui(engine, tray=None):
     upd.pack(pady=(0, px(10)))
 
     # -- Anti-AFK page (own tab: Settings is already as tall as a 1080p screen)
-    ap = add_tab("Anti-AFK")
+    ap = add_tab("More")
+    c = setting(ap, "On/off dot", "A small dot over Roblox: green when the auto features are on, red "
+                "when F6 has them off. It can't be clicked, so it never gets in the way.", "dot")
+    slider(c, "Left to right", "%", "dot_x")
+    slider(c, "Top to bottom", "%", "dot_y")
     c = setting(ap, "Anti-AFK", "Stops the 20-minute idle kick. After 14 minutes with no input in Roblox "
                 "it taps a key. If you're tabbed out, it waits until you stop typing for 3 s, flicks "
                 "Roblox up for a split second, then puts your window back.", "anti_afk")
@@ -1110,6 +1135,41 @@ def run_ui(engine, tray=None):
     afk_key = tk.Label(arow, text="", font=F_B, bg=BG, fg=ACCENT, cursor="hand2", padx=px(12), pady=px(4))
     afk_key.pack(side="right")
     afk_key.bind("<Button-1>", lambda e: click_slot("afk"))
+
+    # -- the on/off dot: a click-through window that follows the Roblox window
+    DOT, KEY = px(12), "#010203"  # KEY: colour made see-through
+    dotwin = tk.Toplevel(root, bg=KEY)
+    dotwin.overrideredirect(True)
+    dotwin.attributes("-topmost", True)
+    dotwin.attributes("-transparentcolor", KEY)
+    dcv = tk.Canvas(dotwin, width=DOT, height=DOT, bg=KEY, highlightthickness=0)
+    dcv.pack()
+    oval = dcv.create_oval(1, 1, DOT - 1, DOT - 1, fill=GREEN, outline="#000000")
+    dotwin.update_idletasks()
+    dot_hwnd = user32.GetParent(dotwin.winfo_id())
+    # layered + transparent (clicks go through) + tool window (no taskbar) + never takes focus
+    user32.SetWindowLongW(dot_hwnd, -20, user32.GetWindowLongW(dot_hwnd, -20) | 0x80000 | 0x20 | 0x80 | 0x8000000)
+    dotwin.withdraw()
+    dot_state = [None]  # (x, y, colour) currently shown, None = hidden
+
+    def update_dot():
+        rbx = find_roblox() if cfg["dot"] else 0
+        # over Roblox while you play, and while the menu is open so you can place it
+        rect = client_rect(rbx) if rbx and user32.GetForegroundWindow() in (rbx, mine()) else None
+        if not rect:
+            if dot_state[0]:
+                dotwin.withdraw()
+                dot_state[0] = None
+            return
+        x, y = dot_pos(rect, cfg["dot_x"], cfg["dot_y"], DOT)
+        state = (x, y, GREEN if engine.enabled else RED)
+        if state != dot_state[0]:
+            if not dot_state[0]:
+                dotwin.deiconify()
+                dotwin.attributes("-topmost", True)
+            dotwin.geometry(f"+{x}+{y}")
+            dcv.itemconfig(oval, fill=state[2])
+            dot_state[0] = state
 
     # -- show / hide / quit
     came_from = [None]  # window F5 opened the menu from, to return to on hide
@@ -1267,6 +1327,7 @@ def run_ui(engine, tray=None):
             text, col, pulse = "Active in Roblox", GREEN, slow
         else:
             text, mark = "Waiting for Roblox window", "\u25cb"
+        update_dot()
         status.config(text=text, fg=col)
         dot.config(text=mark, fg=col if pulse is None else mix(mix(col, BG, 0.65), col, pulse))
         root.after(40, tick)
@@ -1483,6 +1544,11 @@ def selftest():
     assert e.afk_step(t0 + 2 * AFK_SECS) is None  # no Roblox open: nothing, clock reset
     e.cfg["anti_afk"], focus[0] = False, True
     out.clear()
+
+    # the dot sits flush in the corners at 0 % / 100 % and in the middle at 50 %
+    assert dot_pos((100, 200, 800, 600), 0, 0, 12) == (100, 200)
+    assert dot_pos((100, 200, 800, 600), 100, 100, 12) == (888, 788)
+    assert dot_pos((100, 200, 800, 600), 50, 50, 12) == (494, 494)
 
     # F5/F6 stay hotkeys during capture, never bound
     e.capture = "4"
