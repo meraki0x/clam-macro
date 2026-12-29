@@ -37,6 +37,8 @@ KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE = 0x2, 0x8
 MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x2, 0x4
 VK_W, VK_ESCAPE, VK_RETURN, VK_BACK, VK_DELETE, VK_SLASH = 0x57, 0x1B, 0x0D, 0x08, 0x2E, 0xBF
 VK_Q = 0x51  # hold Q = auto-click
+VK_AFK = 0xDD  # "]": default anti-AFK tap, unbound in most games
+AFK_SECS, AFK_QUIET = 14 * 60, 3.0  # Roblox kicks after 20 min idle; wait for 3 s of no input to flick
 VK_F5, VK_F6 = 0x74, 0x75  # F5 show/hide menu, F6 macro on/off (reserved: can't be bound)
 TAG = 0xC1A4  # dwExtraInfo on everything we inject, so our hooks skip their own events
 DIGITS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
@@ -110,6 +112,7 @@ for fn, res, args in [
     ("SetForegroundWindow", w.BOOL, [w.HWND]),
     ("BringWindowToTop", w.BOOL, [w.HWND]),
     ("IsWindow", w.BOOL, [w.HWND]),
+    ("IsIconic", w.BOOL, [w.HWND]),
     ("FindWindowW", w.HWND, [w.LPCWSTR, w.LPCWSTR]),
     ("RegisterClassW", w.ATOM, [ctypes.POINTER(WNDCLASSW)]),
     ("CreateWindowExW", w.HWND, [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, ctypes.c_int, ctypes.c_int,
@@ -193,11 +196,32 @@ def bring_to_front(hwnd):
     fg_tid = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
     me = kernel32.GetCurrentThreadId()
     attached = fg_tid != me and user32.AttachThreadInput(me, fg_tid, True)
-    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE; never on a maximized window, which it would shrink
     user32.SetForegroundWindow(hwnd)
     user32.BringWindowToTop(hwnd)
     if attached:
         user32.AttachThreadInput(me, fg_tid, False)
+
+
+def find_roblox():
+    return user32.FindWindowW(None, "Roblox")
+
+
+def flick(hwnd, tap):
+    """Bring Roblox up for ~0.1 s, tap, and put the user's window back. False if focus was refused."""
+    fg, was_min = user32.GetForegroundWindow(), user32.IsIconic(hwnd)
+    bring_to_front(hwnd)
+    time.sleep(0.04)
+    ok = user32.GetForegroundWindow() == hwnd
+    if ok:
+        tap()
+    time.sleep(0.02)
+    if was_min:
+        user32.ShowWindow(hwnd, 7)  # SW_SHOWMINNOACTIVE
+    if fg and fg != hwnd and user32.IsWindow(fg):
+        bring_to_front(fg)
+    return ok
 
 
 def beep(on):
@@ -207,8 +231,9 @@ def beep(on):
 
 # ---- settings --------------------------------------------------------------
 DEFAULTS = {"autorun": False, "autoclick": False, "q_click": False, "only_roblox": True,
-            "tap_hold": 40, "tap_gap": 40, "cps": 15, "burst": 3, "binds": {}}
-LIMITS = {"tap_hold": (10, 150), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
+            "tap_hold": 40, "tap_gap": 40, "cps": 15, "burst": 3, "binds": {},
+            "anti_afk": False, "afk_vk": VK_AFK, "afk_name": "]"}
+LIMITS = {"afk_vk": (1, 254), "tap_hold": (10, 150), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
 
 
 def load_cfg(path=None):
@@ -248,11 +273,13 @@ def save_cfg(cfg, path=None):
 # ---- engine: all input logic, testable without hooks -----------------------
 class Engine:
     def __init__(self, cfg=None, send_key=send_key, send_mouse=send_mouse,
-                 focused=roblox_focused, own=own_window_focused, cfg_path=None, beep=beep):
+                 focused=roblox_focused, own=own_window_focused, cfg_path=None, beep=beep,
+                 find_roblox=find_roblox, flick=flick):
         self.cfg = cfg if cfg is not None else load_cfg(cfg_path)
         self.cfg_path = cfg_path
         self.send_key, self.send_mouse, self.focused, self.own = send_key, send_mouse, focused, own
-        self.beep = beep
+        self.beep, self.find_roblox, self.flick = beep, find_roblox, flick
+        self.last_real = self.last_game = time.monotonic()  # any real input / real input in Roblox
         self.on_toggle = lambda: None    # set by the tray to refresh its tooltip
         self.lock = threading.Lock()
         self.enabled = True              # F6 master switch; starts on every launch
@@ -458,6 +485,43 @@ class Engine:
                 self.wake.wait(0.1)
                 self.wake.clear()
 
+    # -- anti-AFK
+    def tap_afk(self):
+        self.send_key(self.cfg["afk_vk"])
+        time.sleep(0.05)  # long enough for the game to see it
+        self.send_key(self.cfg["afk_vk"], True)
+
+    def afk_step(self, now):
+        """One anti-AFK check. Returns "tap", "flick", "refused" or None (for the self-test)."""
+        focused = self.focused()
+        if focused and now - self.last_real < 1.5:
+            self.last_game = now  # you're playing
+        if not (self.cfg["anti_afk"] and self.enabled) or not self.find_roblox():
+            self.last_game = now
+            return None
+        if now - self.last_game < AFK_SECS:
+            return None
+        if focused:
+            self.tap_afk()
+            result = "tap"
+        elif now - self.last_real < AFK_QUIET or self.capture is not None:
+            return None  # you're using the PC: wait for a pause
+        elif self.flick(self.find_roblox(), self.tap_afk):
+            result = "flick"
+        else:
+            self.last_game = now - AFK_SECS + 30  # Windows refused focus: retry in 30 s
+            return "refused"
+        self.last_game = now
+        return result
+
+    def afk_loop(self):
+        while True:
+            time.sleep(1)
+            try:
+                self.afk_step(time.monotonic())
+            except Exception:
+                log(traceback.format_exc())
+
     def release_all(self):
         for tgt in list(self.held.values()):
             self.send_key(tgt, True)
@@ -474,6 +538,7 @@ class Engine:
         if n == 0:
             k = KBDLLHOOKSTRUCT.from_address(lp)
             if k.dwExtraInfo != TAG:
+                self.last_real = time.monotonic()
                 try:
                     if self.on_key(k.vkCode, k.scanCode, k.flags & 1, wp in (WM_KEYDOWN, WM_SYSKEYDOWN)):
                         return 1
@@ -483,9 +548,11 @@ class Engine:
 
     def _ms_cb(self, n, wp, lp):
         self.last_cb = kernel32.GetTickCount()
-        if n == 0 and wp != WM_MOUSEMOVE:
+        if n == 0:
             m = MSLLHOOKSTRUCT.from_address(lp)
             if m.dwExtraInfo != TAG:
+                self.last_real = time.monotonic()
+            if wp != WM_MOUSEMOVE and m.dwExtraInfo != TAG:
                 try:
                     if self.on_mouse(wp, (m.mouseData >> 16) & 0xFFFF):
                         return 1
@@ -616,7 +683,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "1.0.2"          # bump for every release; the tag is "v" + VERSION
+VERSION = "1.1.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -984,6 +1051,7 @@ def run_ui(engine, tray=None):
         slots[d] = {"name": name, "badge": badge}
 
     def refresh_slots():
+        afk_key.config(text="Press a key\u2026" if engine.capture == "afk" else cfg["afk_name"])
         for d, s in slots.items():
             b = cfg["binds"].get(d)
             if engine.capture != d:
@@ -1008,6 +1076,18 @@ def run_ui(engine, tray=None):
              font=F_S, bg=BG, fg="#4a5060").pack(pady=(0, px(2)))
     upd = tk.Label(root, text=f"v{VERSION}", font=F_S, bg=BG, fg=MUTED)
     upd.pack(pady=(0, px(10)))
+
+    # -- Anti-AFK page (own tab: Settings is already as tall as a 1080p screen)
+    ap = add_tab("Anti-AFK")
+    c = setting(ap, "Anti-AFK", "Stops the 20-minute idle kick. After 14 minutes with no input in Roblox "
+                "it taps a key. If you're tabbed out, it waits until you stop typing for 3 s, flicks "
+                "Roblox up for a split second, then puts your window back.", "anti_afk")
+    arow = tk.Frame(c, bg=PANEL)
+    arow.pack(fill="x", pady=(px(12), 0))
+    tk.Label(arow, text="Key it taps", font=F_B, bg=PANEL, fg=TEXT).pack(side="left")
+    afk_key = tk.Label(arow, text="", font=F_B, bg=BG, fg=ACCENT, cursor="hand2", padx=px(12), pady=px(4))
+    afk_key.pack(side="right")
+    afk_key.bind("<Button-1>", lambda e: click_slot("afk"))
 
     # -- show / hide / quit
     came_from = [None]  # window F5 opened the menu from, to return to on hide
@@ -1120,10 +1200,14 @@ def run_ui(engine, tray=None):
                 d, b = engine.captured.get_nowait()
             except queue.Empty:
                 break
-            if b is not False:
+            if d == "afk":  # Esc / Backspace / a mouse button keep the old key
+                if b and b["src"].startswith("k"):
+                    cfg.update(afk_vk=int(b["src"][1:]), afk_name=b["name"])
+                    engine.save()
+            elif b is not False:
                 engine.set_bind(d, b)
             refresh_slots()
-            if b:
+            if b and d != "afk":
                 flash(d)
         while True:  # F5, tray clicks, second launches
             try:
@@ -1347,6 +1431,37 @@ def selftest():
     install_update(pathlib.Path(good).as_uri(), exe)  # a second update replaces the stale .old
     shutil.rmtree(tmpd, ignore_errors=True)
 
+    # anti-AFK: quiet until 14 min idle in Roblox; taps when focused, flicks when tabbed out
+    out.clear()
+    flicks, rbx = [], [1]
+    e.find_roblox = lambda: rbx[0]
+    e.flick = lambda hwnd, tap: (flicks.append(hwnd), tap(), True)[2]
+    e.capture, e.chat, e.enabled = None, False, True
+    t0 = 1000.0
+    e.last_real = e.last_game = t0
+    assert e.afk_step(t0 + AFK_SECS + 1) is None and e.last_game == t0 + AFK_SECS + 1  # off: no clock
+    e.cfg["anti_afk"] = True
+    focus[0] = True
+    e.last_game = t0
+    assert e.afk_step(t0 + AFK_SECS - 1) is None and not out
+    assert e.afk_step(t0 + AFK_SECS + 1) == "tap" and out == [(VK_AFK, D), (VK_AFK, U)], out
+    assert e.afk_step(t0 + AFK_SECS + 2) is None  # clock restarted
+    e.last_real = t0 + 2 * AFK_SECS  # playing in Roblox resets it
+    assert e.afk_step(t0 + 2 * AFK_SECS + 1) is None and e.last_game == t0 + 2 * AFK_SECS + 1
+    focus[0], out[:] = False, []
+    e.last_game, e.last_real = t0, t0 + AFK_SECS  # tabbed out and typing elsewhere: wait
+    assert e.afk_step(t0 + AFK_SECS + 1) is None and not flicks
+    assert e.afk_step(t0 + AFK_SECS + AFK_QUIET + 1) == "flick" and flicks == [1] and len(out) == 2
+    e.flick = lambda hwnd, tap: False
+    e.last_game = t0
+    assert e.afk_step(t0 + 2 * AFK_SECS) == "refused"
+    assert e.afk_step(t0 + 2 * AFK_SECS + 1) is None  # retries in 30 s, not every second
+    rbx[0] = 0
+    e.last_game = t0
+    assert e.afk_step(t0 + 2 * AFK_SECS) is None  # no Roblox open: nothing, clock reset
+    e.cfg["anti_afk"], focus[0] = False, True
+    out.clear()
+
     # F5/F6 stay hotkeys during capture, never bound
     e.capture = "4"
     e.on_key(VK_F5, 63, 0, True); e.on_key(VK_F5, 63, 0, False)
@@ -1408,6 +1523,7 @@ def main():
     started = threading.Event()
     threading.Thread(target=engine.hook_loop, args=(started, tray), daemon=True).start()
     threading.Thread(target=engine.clicker_loop, daemon=True).start()
+    threading.Thread(target=engine.afk_loop, daemon=True).start()
     started.wait(2)
     try:
         run_ui(engine, tray)
