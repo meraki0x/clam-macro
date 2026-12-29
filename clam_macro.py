@@ -683,7 +683,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "1.1.0"          # bump for every release; the tag is "v" + VERSION
+VERSION = "1.1.1"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -696,12 +696,36 @@ def version_tuple(v):
         return ()
 
 
-def latest_release(timeout=8):
-    """(version, download url) of the newest GitHub release, or None if it has no exe."""
+def https_get(url, timeout, **headers):
+    import ssl
     import urllib.request
-    req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
-                                 headers={"User-Agent": "ClamMacro", "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    ctx = ssl.create_default_context()  # Windows store: keeps antivirus / company roots working
+    try:
+        import certifi  # Windows only fetches missing roots (GitHub's Let's Encrypt one) for its own apps
+        ctx.load_verify_locations(certifi.where())
+    except ImportError:
+        pass
+    req = urllib.request.Request(url, headers={"User-Agent": "ClamMacro", **headers})
+    return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+
+
+def why_failed(ex):
+    s = str(ex)
+    if "CERTIFICATE" in s:
+        return "security certificate"
+    if "timed out" in s or isinstance(ex, TimeoutError):
+        return "timed out"
+    if "403" in s or "429" in s:
+        return "GitHub busy, try later"
+    if isinstance(ex, ValueError):
+        return str(ex)
+    return "no connection"
+
+
+def latest_release(timeout=20):  # the first TLS handshake can take ~8 s on some networks
+    """(version, download url) of the newest GitHub release, or None if it has no exe."""
+    with https_get(f"https://api.github.com/repos/{REPO}/releases/latest", timeout,
+                   Accept="application/vnd.github+json") as r:
         data = json.load(r)
     url = next((a["browser_download_url"] for a in data.get("assets", []) if a.get("name") == ASSET), None)
     return (data.get("tag_name", "").lstrip("vV"), url) if url else None
@@ -709,11 +733,9 @@ def latest_release(timeout=8):
 
 def install_update(url, exe=None):
     """Download the new exe beside the running one and swap them; the caller then restarts."""
-    import urllib.request
     exe = exe or sys.executable
     new, old = exe + ".new", exe + ".old"
-    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "ClamMacro"}),
-                                timeout=120) as r, open(new, "wb") as f:
+    with https_get(url, 120) as r, open(new, "wb") as f:
         shutil.copyfileobj(r, f)
     with open(new, "rb") as f:
         ok = f.read(2) == b"MZ" and os.path.getsize(new) > 1_000_000
@@ -1173,8 +1195,8 @@ def run_ui(engine, tray=None):
             restart_updated()
             quit_app()
         elif not quiet:
-            upd_show("Update failed - check your internet" if offer[0] else
-                     "Couldn't check for updates", RED)
+            upd_show(("Update failed" if offer[0] else "Couldn't check for updates")
+                     + f" ({why_failed(val)})", RED)
 
     upd.bind("<Button-1>", upd_click)
     upd.bind("<Enter>", lambda e: upd.config(fg=TEXT) if str(upd.cget("cursor")) else None)
