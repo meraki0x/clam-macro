@@ -149,6 +149,7 @@ kernel32.CloseHandle.argtypes = [w.HANDLE]
 
 APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "ClamMacro")
 CFG_PATH = os.path.join(APP_DIR, "settings.json")
+STATS_PATH = os.path.join(APP_DIR, "stats.png")  # the latest stat check; each new one replaces it
 
 
 def log(msg):
@@ -228,6 +229,95 @@ def dot_pos(rect, x_pct, y_pct, size):
     return left + round((width - size) * x_pct / 100), top + round((height - size) * y_pct / 100)
 
 
+# ---- stat check: spot the in-game stats panel and save a picture of it ----------
+STAT_FILL, STAT_EDGE = 184, 100  # the panel's flat grey inside and its darker grey border
+
+
+def _grey(p, v, tol=6):
+    return abs(p[0] - v) <= tol and abs(p[1] - v) <= tol and abs(p[2] - v) <= tol
+
+
+def find_stats_panel(img, f=4):
+    """Crop box (left, top, right, bottom) of the stats panel in a Roblox screenshot, or None."""
+    from PIL import Image, ImageChops
+    img = img.convert("RGB")
+    W_, H_ = img.size
+    small = img.resize((W_ // f, H_ // f), Image.NEAREST)  # nearest keeps the flat colours exact
+    sw, sh = small.size
+    near = [ch.point(lambda v: 255 if abs(v - STAT_FILL) <= 6 else 0) for ch in small.split()]
+    mask = bytearray(ImageChops.multiply(ImageChops.multiply(near[0], near[1]), near[2]).tobytes())
+    best = None  # biggest patch of panel grey: (count, x0, y0, x1, y1)
+    for start in range(sw * sh):
+        if mask[start] != 255:
+            continue
+        mask[start], stack, n = 1, [start], 0
+        x0, y0, x1, y1 = sw, sh, 0, 0
+        while stack:
+            i = stack.pop()
+            n += 1
+            x, y = i % sw, i // sw
+            x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x), max(y1, y)
+            for j in ((i - 1) if x else -1, (i + 1) if x < sw - 1 else -1, i - sw, i + sw):
+                if 0 <= j < sw * sh and mask[j] == 255:
+                    mask[j] = 1
+                    stack.append(j)
+        if not best or n > best[0]:
+            best = (n, x0, y0, x1, y1)
+    if not best:
+        return None
+    n, x0, y0, x1, y1 = best
+    bw, bh = x1 - x0 + 1, y1 - y0 + 1
+    if bw * f < W_ * 0.08 or not 1.0 <= bh / bw <= 1.5 or n < bw * bh * 0.6:
+        return None
+    sp = small.load()  # the patch must be framed by the darker border on all four sides
+    ring = [(x0 - 2, y) for y in range(y0, y1, 3)] + [(x1 + 2, y) for y in range(y0, y1, 3)] + \
+           [(x, y0 - 2) for x in range(x0, x1, 3)] + [(x, y1 + 2) for x in range(x0, x1, 3)]
+    ring = [q for q in ring if 0 <= q[0] < sw and 0 <= q[1] < sh]
+    if len(ring) < 8 or sum(_grey(sp[q], STAT_EDGE) for q in ring) < len(ring) * 0.7:
+        return None
+    full = img.load()
+
+    def walk(x, y, dx, dy):  # from just inside the panel, out across the border (and the top tab)
+        while 0 <= x + dx < W_ and 0 <= y + dy < H_ and (
+                _grey(full[x + dx, y + dy], STAT_FILL) or _grey(full[x + dx, y + dy], STAT_EDGE)):
+            x, y = x + dx, y + dy
+        return x, y
+    cx, cy = (x0 + x1) // 2 * f, (y0 + y1) // 2 * f
+    left = walk(x0 * f + f, cy, -1, 0)[0]
+    right = walk(x1 * f, cy, 1, 0)[0]
+    top = walk(cx, y0 * f + f, 0, -1)[1]
+    bottom = walk(cx, y1 * f, 0, 1)[1]
+    m = 2  # keep the thin outline
+    return max(0, left - m), max(0, top - m), min(W_, right + 1 + m), min(H_, bottom + 1 + m)
+
+
+def stats_loop(engine):
+    """Once a second while Roblox is in front: when the stats panel opens, save a picture of it."""
+    from PIL import ImageGrab
+    was_open = False
+    while True:
+        time.sleep(1)
+        try:
+            rect = client_rect(find_roblox()) if engine.cfg["stat_check"] and engine.focused() else None
+            if not rect:
+                was_open = False
+                continue
+            bbox = (rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3])
+            box = find_stats_panel(ImageGrab.grab(bbox))
+            if box and not was_open:
+                time.sleep(0.4)  # let it finish opening
+                img = ImageGrab.grab(bbox)
+                box = find_stats_panel(img)
+                if box:
+                    os.makedirs(APP_DIR, exist_ok=True)
+                    img.crop(box).save(STATS_PATH + ".tmp", "PNG")
+                    os.replace(STATS_PATH + ".tmp", STATS_PATH)  # the old one is gone
+                    engine.ui_events.put(("stats", None))
+            was_open = bool(box)
+        except Exception:
+            log(traceback.format_exc())
+
+
 def flick(hwnd, tap):
     """Bring Roblox up for ~0.1 s, tap, and put the user's window back. False if focus was refused."""
     fg, was_min = user32.GetForegroundWindow(), user32.IsIconic(hwnd)
@@ -253,7 +343,7 @@ def beep(on):
 DEFAULTS = {"autorun": False, "autoclick": False, "q_click": False, "only_roblox": True,
             "tap_hold": 40, "tap_gap": 40, "cps": 15, "burst": 3, "binds": {},
             "anti_afk": False, "afk_vk": VK_AFK, "afk_name": "]",
-            "dot": True, "dot_x": 50, "dot_y": 2}
+            "dot": True, "dot_x": 50, "dot_y": 2, "stat_check": True}
 LIMITS = {"afk_vk": (1, 254), "dot_x": (0, 100), "dot_y": (0, 100), "tap_hold": (10, 150), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
 
 
@@ -704,7 +794,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "1.2.0"          # bump for every release; the tag is "v" + VERSION
+VERSION = "1.3.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -1171,6 +1261,32 @@ def run_ui(engine, tray=None):
             dcv.itemconfig(oval, fill=state[2])
             dot_state[0] = state
 
+    # -- Stat check page
+    stp = add_tab("Stat check")
+    setting(stp, "Auto stat check", "Open your stats menu in Roblox and Clam Macro saves a picture of "
+            "it here. Each new one replaces the last.", "stat_check")
+    stat_time = tk.Label(stp, text="", font=F_S, bg=BG, fg=MUTED)
+    stat_time.pack(anchor="w", pady=(0, px(6)))
+    stat_img = tk.Label(stp, bg=BG)
+    stat_img.pack()
+    stat_photo = [None]  # tk drops an image nobody holds
+
+    def load_stats():
+        try:
+            from PIL import Image, ImageTk
+            im = Image.open(STATS_PATH)
+            im.load()
+        except (OSError, ImportError):
+            stat_time.config(text="No stats yet: open your stats menu in Roblox.")
+            return
+        k = min(px(W - 40) / im.width, px(520) / im.height, 1.5)
+        im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
+        stat_photo[0] = ImageTk.PhotoImage(im)
+        stat_img.config(image=stat_photo[0])
+        stat_time.config(text="Taken " + time.strftime("%b %#d, %#I:%M %p",
+                                                       time.localtime(os.path.getmtime(STATS_PATH))))
+    load_stats()
+
     # -- show / hide / quit
     came_from = [None]  # window F5 opened the menu from, to return to on hide
     told = [False]      # tray balloon shown once per launch
@@ -1296,6 +1412,9 @@ def run_ui(engine, tray=None):
                 kind, fg = engine.ui_events.get_nowait()
             except queue.Empty:
                 break
+            if kind == "stats":
+                load_stats()
+                continue
             if kind == "quit":
                 quit_app()
                 return
@@ -1550,6 +1669,28 @@ def selftest():
     assert dot_pos((100, 200, 800, 600), 100, 100, 12) == (888, 788)
     assert dot_pos((100, 200, 800, 600), 50, 50, 12) == (494, 494)
 
+    # stat check: finds a drawn stats panel (any size), crops it with its border and top tab,
+    # and ignores a scene without one or plain grey with no border
+    from PIL import Image, ImageDraw
+    for scale in (1.0, 1.6):
+        S = lambda v: round(v * scale)  # noqa: E731
+        scr = Image.new("RGB", (S(1280), S(720)), (40, 60, 110))
+        d = ImageDraw.Draw(scr)
+        d.rectangle((S(60), S(60), S(260), S(400)), fill=(184, 184, 184))   # borderless grey wall
+        L, T, R, B = S(500), S(120), S(900), S(620)
+        d.rectangle((L + S(130), T - S(30), R - S(130), T + S(10)), fill=(100, 100, 100))  # top tab
+        d.rectangle((L, T, R, B), fill=(100, 100, 100))
+        d.rectangle((L + S(14), T + S(14), R - S(14), B - S(14)), fill=(184, 184, 184))
+        for k in range(12):  # lines of stat text
+            d.rectangle((L + S(40), T + S(40 + k * 35), L + S(330), T + S(55 + k * 35)), fill=(0, 0, 0))
+        box = find_stats_panel(scr)
+        want = (L - 2, T - S(30) - 2, R + 3, B + 3)
+        assert box and all(abs(a - b) <= 3 for a, b in zip(box, want)), (scale, box, want)
+    assert find_stats_panel(Image.new("RGB", (1280, 720), (40, 60, 110))) is None
+    scr = Image.new("RGB", (1280, 720), (40, 60, 110))
+    ImageDraw.Draw(scr).rectangle((400, 100, 800, 600), fill=(184, 184, 184))
+    assert find_stats_panel(scr) is None
+
     # F5/F6 stay hotkeys during capture, never bound
     e.capture = "4"
     e.on_key(VK_F5, 63, 0, True); e.on_key(VK_F5, 63, 0, False)
@@ -1612,6 +1753,7 @@ def main():
     threading.Thread(target=engine.hook_loop, args=(started, tray), daemon=True).start()
     threading.Thread(target=engine.clicker_loop, daemon=True).start()
     threading.Thread(target=engine.afk_loop, daemon=True).start()
+    threading.Thread(target=stats_loop, args=(engine,), daemon=True).start()
     started.wait(2)
     try:
         run_ui(engine, tray)
