@@ -14,7 +14,7 @@ if ($LASTEXITCODE -eq 0) { throw "v$v is already released. Bump VERSION in clam_
 
 python clam_macro.py --selftest
 if ($LASTEXITCODE) { throw 'Self-test failed' }
-python -m PyInstaller --noconfirm --onefile --windowed --name ClamMacro --icon assets/clam.ico --add-data "assets;assets" clam_macro.py
+python -m PyInstaller --noconfirm --onefile --windowed --name ClamMacro --icon assets/clam.ico --add-data "assets;assets" --exclude-module numpy --exclude-module PIL._avif --exclude-module PIL._webp --exclude-module PIL._imagingcms clam_macro.py
 if ($LASTEXITCODE) { throw 'Build failed' }
 Remove-Item -Recurse -Force build, ClamMacro.spec
 
