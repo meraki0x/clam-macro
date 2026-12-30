@@ -152,6 +152,8 @@ kernel32.CloseHandle.argtypes = [w.HANDLE]
 APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "ClamMacro")
 CFG_PATH = os.path.join(APP_DIR, "settings.json")
 STATS_PATH = os.path.join(APP_DIR, "stats.png")  # the latest stat check; each new one replaces it
+GANK_PATH = os.path.join(APP_DIR, "gank.png")    # the latest gank screenshot; each new one replaces it
+GANK_COOLDOWN = 60  # s between gank alerts, so combat flickering on and off can't spam Discord
 
 
 def log(msg):
@@ -293,31 +295,111 @@ def find_stats_panel(img, f=4):
     return max(0, left - m), max(0, top - m), min(W_, right + 1 + m), min(H_, bottom + 1 + m)
 
 
-def stats_loop(engine):
-    """Once a second while Roblox is in front: when the stats panel opens, save a picture of it."""
+def in_combat(img):
+    """True if the HUD shows the combat marker: a wide band of muted red right above the black health bar."""
+    from PIL import Image, ImageChops
+    W_, H_ = img.size
+    hud = img.convert("RGB").crop((0, 0, int(W_ * 0.7), int(H_ * 0.45))).reduce(2)
+
+    def rows(lo, hi):  # fraction of each row whose pixels have every channel in its (lo, hi) range
+        ch = [c.point(lambda v, a=a, b=b: 255 if a <= v <= b else 0)
+              for c, a, b in zip(hud.split(), lo, hi)]
+        m = ImageChops.multiply(ImageChops.multiply(ch[0], ch[1]), ch[2])
+        return [v / 255 for v in m.resize((1, hud.height), Image.BOX).tobytes()]
+    red = rows((132, 42, 42), (172, 78, 78))
+    dark = rows((0, 0, 0), (30, 30, 30))
+    h, band, gap = hud.height, max(2, round(H_ * 0.006)), max(3, round(H_ * 0.02))
+    y = 0
+    while y < h:
+        if red[y] < 0.15:
+            y += 1
+            continue
+        top = y
+        while y < h and red[y] >= 0.15:
+            y += 1
+        if y - top >= band and any(d >= 0.25 for d in dark[y:y + gap]):
+            return True
+    return False
+
+
+def send_discord(url, user_id, png=None, text=None):
+    """Post to a Discord webhook: a ping for user_id, and the screenshot if given."""
+    import re
+    import uuid
+    if not re.fullmatch(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[\w-]+", url):
+        raise ValueError("that isn't a Discord webhook link")
+    if user_id and not re.fullmatch(r"\d{17,20}", user_id):
+        raise ValueError("your Discord ID should be 17-20 digits")
+    ping = f"<@{user_id}> " if user_id else ""
+    payload = {"username": "Clam Macro", "content": ping + (text or "got ganked!"),
+               "allowed_mentions": {"users": [user_id] if user_id else []}}  # pings only that person
+    b = uuid.uuid4().hex
+    parts = [f'--{b}\r\nContent-Disposition: form-data; name="payload_json"\r\n'
+             f'Content-Type: application/json\r\n\r\n{json.dumps(payload)}\r\n'.encode()]
+    if png:
+        parts.append(f'--{b}\r\nContent-Disposition: form-data; name="files[0]"; filename="gank.png"\r\n'
+                     'Content-Type: image/png\r\n\r\n'.encode() + png + b"\r\n")
+    parts.append(f"--{b}--\r\n".encode())
+    with https_get(url, 20, data=b"".join(parts), **{"Content-Type": f"multipart/form-data; boundary={b}"}):
+        pass
+
+
+def screen_loop(engine, tray=None):
+    """Once a second while Roblox is in front: save the stats panel when it opens, and catch ganks."""
     from PIL import ImageGrab
-    was_open = False
+    stats_open = fighting = False
+    last_gank = -GANK_COOLDOWN
     while True:
         time.sleep(1)
         try:
-            rect = client_rect(find_roblox()) if engine.cfg["stat_check"] and engine.focused() else None
+            c = engine.cfg
+            want = c["stat_check"] or c["gank_alert"]
+            rect = client_rect(find_roblox()) if want and engine.focused() else None
             if not rect:
-                was_open = False
+                stats_open = fighting = False
                 continue
             bbox = (rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3])
-            box = find_stats_panel(ImageGrab.grab(bbox))
-            if box and not was_open:
+            img = ImageGrab.grab(bbox)
+            box = find_stats_panel(img) if c["stat_check"] else None
+            if box and not stats_open:
                 time.sleep(0.4)  # let it finish opening
                 img = ImageGrab.grab(bbox)
                 box = find_stats_panel(img)
                 if box:
-                    os.makedirs(APP_DIR, exist_ok=True)
-                    img.crop(box).save(STATS_PATH + ".tmp", "PNG")
-                    os.replace(STATS_PATH + ".tmp", STATS_PATH)  # the old one is gone
+                    save_png(img.crop(box), STATS_PATH)
                     engine.ui_events.put(("stats", None))
-            was_open = bool(box)
+            stats_open = bool(box)
+            now_fighting = c["gank_alert"] and in_combat(img)
+            if now_fighting and not fighting and time.monotonic() - last_gank >= GANK_COOLDOWN:
+                last_gank = time.monotonic()
+                save_png(img, GANK_PATH)
+                engine.ui_events.put(("gank", None))
+                if tray:
+                    tray.balloon("You're in combat! Screenshot saved in Clam Macro.")
+                if c["gank_discord"] and c["webhook_url"]:
+                    with open(GANK_PATH, "rb") as f:
+                        png = f.read()
+                    threading.Thread(target=webhook_job, args=(engine, c["webhook_url"], c["discord_id"], png),
+                                     daemon=True).start()
+            fighting = now_fighting
         except Exception:
             log(traceback.format_exc())
+
+
+def save_png(img, path):
+    os.makedirs(APP_DIR, exist_ok=True)
+    img.save(path + ".tmp", "PNG")
+    os.replace(path + ".tmp", path)  # the old one is gone
+
+
+def webhook_job(engine, url, user_id, png=None, text=None):
+    try:
+        send_discord(url, user_id, png, text)
+        result = "Sent to Discord " + time.strftime("%#I:%M %p")
+    except Exception as ex:
+        log(traceback.format_exc())
+        result = f"Discord send failed ({why_failed(ex)})"
+    engine.ui_events.put(("webhook", result))
 
 
 def flick(hwnd, tap):
@@ -346,8 +428,9 @@ DEFAULTS = {"autorun": False, "autoclick": False, "q_click": False, "only_roblox
             "run_hold": 150, "tap_gap": 40, "cps": 15, "burst": 3, "binds": {},
             "anti_afk": False, "afk_vk": VK_AFK, "afk_name": "]",
             "dot": True, "dot_x": 50, "dot_y": 2, "stat_check": True,
-            "menu_vk": VK_F5, "menu_name": "F5", "toggle_vk": VK_F6, "toggle_name": "F6"}
-LIMITS = {"afk_vk": (1, 254), "menu_vk": (1, 254), "toggle_vk": (1, 254), "dot_x": (0, 100), "dot_y": (0, 100), "run_hold": (100, 300), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
+            "menu_vk": VK_F5, "menu_name": "F5", "toggle_vk": VK_F6, "toggle_name": "F6",
+            "gank_alert": True, "gank_discord": False, "webhook_url": "", "discord_id": ""}
+LIMITS = {"afk_vk": (1, 254), "menu_vk": (1, 254), "toggle_vk": (1, 254), "dot_x": (0, 100), "dot_y": (0, 100), "run_hold": (70, 300), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
 
 
 def load_cfg(path=None):
@@ -798,7 +881,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "1.4.0"          # bump for every release; the tag is "v" + VERSION
+VERSION = "1.5.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -811,7 +894,7 @@ def version_tuple(v):
         return ()
 
 
-def https_get(url, timeout, **headers):
+def https_get(url, timeout, data=None, **headers):
     import ssl
     import urllib.request
     ctx = ssl.create_default_context()  # Windows store: keeps antivirus / company roots working
@@ -820,7 +903,7 @@ def https_get(url, timeout, **headers):
         ctx.load_verify_locations(certifi.where())
     except ImportError:
         pass
-    req = urllib.request.Request(url, headers={"User-Agent": "ClamMacro", **headers})
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": "ClamMacro", **headers})
     return urllib.request.urlopen(req, timeout=timeout, context=ctx)
 
 
@@ -830,8 +913,10 @@ def why_failed(ex):
         return "security certificate"
     if "timed out" in s or isinstance(ex, TimeoutError):
         return "timed out"
+    if "404" in s:
+        return "link not found"
     if "403" in s or "429" in s:
-        return "GitHub busy, try later"
+        return "too many requests, try later"
     if isinstance(ex, ValueError):
         return str(ex)
     return "no connection"
@@ -1284,27 +1369,67 @@ def run_ui(engine, tray=None):
     stp = add_tab("Stat check")
     setting(stp, "Auto stat check", "Open your stats menu in Roblox and Clam Macro saves a picture of "
             "it here. Each new one replaces the last.", "stat_check")
-    stat_time = tk.Label(stp, text="", font=F_S, bg=BG, fg=MUTED)
-    stat_time.pack(anchor="w", pady=(0, px(6)))
-    stat_img = tk.Label(stp, bg=BG)
-    stat_img.pack()
-    stat_photo = [None]  # tk drops an image nobody holds
 
-    def load_stats():
-        try:
-            from PIL import Image, ImageTk
-            im = Image.open(STATS_PATH)
-            im.load()
-        except (OSError, ImportError):
-            stat_time.config(text="No stats yet: open your stats menu in Roblox.")
-            return
-        k = min(px(W - 40) / im.width, px(520) / im.height, 1.5)
-        im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
-        stat_photo[0] = ImageTk.PhotoImage(im)
-        stat_img.config(image=stat_photo[0])
-        stat_time.config(text="Taken " + time.strftime("%b %#d, %#I:%M %p",
-                                                       time.localtime(os.path.getmtime(STATS_PATH))))
-    load_stats()
+    def picture(parent, path, empty, max_h):
+        """A saved screenshot with the time it was taken; returns a function that reloads it."""
+        when = tk.Label(parent, text="", font=F_S, bg=BG, fg=MUTED)
+        when.pack(anchor="w", pady=(0, px(6)))
+        img = tk.Label(parent, bg=BG)
+        img.pack()
+        keep = [None]  # tk drops an image nobody holds
+
+        def load():
+            try:
+                from PIL import Image, ImageTk
+                im = Image.open(path)
+                im.load()
+            except (OSError, ImportError):
+                when.config(text=empty)
+                return
+            k = min(px(W - 40) / im.width, px(max_h) / im.height, 1.5)
+            im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
+            keep[0] = ImageTk.PhotoImage(im)
+            img.config(image=keep[0])
+            when.config(text="Taken " + time.strftime("%b %#d, %#I:%M %p", time.localtime(os.path.getmtime(path))))
+        load()
+        return load
+    load_stats = picture(stp, STATS_PATH, "No stats yet: open your stats menu in Roblox.", 520)
+
+    # -- Ganks page
+    gp = add_tab("Ganks")
+    setting(gp, "Gank alert", "When you're put in combat (Roblox in front), it takes a screenshot "
+            "and shows a notification.", "gank_alert")
+    c = setting(gp, "Send to Discord", "Posts the screenshot to your server and pings you.",
+                "gank_discord")
+
+    def field(label, key, show=""):
+        tk.Label(c, text=label, font=F_S, bg=PANEL, fg=TEXT, justify="left",
+                 wraplength=px(W - 90)).pack(anchor="w", pady=(px(10), px(3)))
+        var = tk.StringVar(value=cfg[key])
+        tk.Entry(c, textvariable=var, font=F_S, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat",
+                 show=show).pack(fill="x", ipady=px(5))
+
+        def save(*_):
+            cfg[key] = var.get().strip()
+            engine.save()
+        var.trace_add("write", save)
+    field("Webhook link", "webhook_url", show="\u2022")  # hidden: anyone with it can post to the channel
+    field("Your Discord ID (turn on Developer Mode, right-click your name, Copy User ID)", "discord_id")
+    trow = tk.Frame(c, bg=PANEL)
+    trow.pack(fill="x", pady=(px(12), 0))
+    test_btn = tk.Label(trow, text="Send test", font=F_B, bg=BG, fg=ACCENT, cursor="hand2",
+                        padx=px(12), pady=px(4))
+    test_btn.pack(side="left")
+    hook_lbl = tk.Label(trow, text="", font=F_S, bg=PANEL, fg=MUTED)
+    hook_lbl.pack(side="left", padx=(px(10), 0))
+
+    def send_test(_):
+        hook_lbl.config(text="Sending\u2026", fg=MUTED)
+        threading.Thread(target=webhook_job, args=(engine, cfg["webhook_url"], cfg["discord_id"], None,
+                                                   "test from Clam Macro: gank alerts will ping you here."),
+                         daemon=True).start()
+    test_btn.bind("<Button-1>", send_test)
+    load_gank = picture(gp, GANK_PATH, "No ganks yet.", 220)
 
     # -- show / hide / quit
     came_from = [None]  # window F5 opened the menu from, to return to on hide
@@ -1437,6 +1562,12 @@ def run_ui(engine, tray=None):
                 break
             if kind == "stats":
                 load_stats()
+                continue
+            if kind == "gank":
+                load_gank()
+                continue
+            if kind == "webhook":
+                hook_lbl.config(text=fg, fg=RED if "failed" in fg else GREEN)
                 continue
             if kind == "quit":
                 quit_app()
@@ -1726,6 +1857,42 @@ def selftest():
     ImageDraw.Draw(scr).rectangle((400, 100, 800, 600), fill=(184, 184, 184))
     assert find_stats_panel(scr) is None
 
+    # gank: the combat marker (muted red band right above the black health bar) at any screen size
+    for W_, H_ in ((1920, 1080), (1280, 720)):
+        k = W_ / 1920
+        scr = Image.new("RGB", (W_, H_), (24, 34, 70))
+        d = ImageDraw.Draw(scr)
+        d.rectangle((0, round(70 * k), round(800 * k), round(110 * k)), fill=(10, 10, 10))  # health bar
+        assert not in_combat(scr), W_
+        d.rectangle((round(30 * k), round(15 * k), round(500 * k), round(66 * k)), fill=(152, 64, 62))
+        assert in_combat(scr), W_
+    scr = Image.new("RGB", (1920, 1080), (24, 34, 70))
+    ImageDraw.Draw(scr).rectangle((0, 100, 1300, 300), fill=(150, 62, 60))  # red wall, no bar
+    assert not in_combat(scr)
+    # Discord: only real webhook links and IDs; the upload carries the ping and the picture
+    for bad_url, bad_id in (("https://evil.example/api/webhooks/1/x", ""),
+                            ("https://discord.com/api/webhooks/123/abc", "12ab")):
+        try:
+            send_discord(bad_url, bad_id)
+            raise AssertionError("bad webhook input accepted")
+        except ValueError:
+            pass
+    sent = {}
+
+    class _Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    real_get = globals()["https_get"]
+    globals()["https_get"] = lambda url, timeout, data=None, **h: sent.update(url=url, data=data, h=h) or _Resp()
+    try:
+        send_discord("https://discord.com/api/webhooks/123/abc-DEF", "123456789012345678", b"\x89PNGfake")
+    finally:
+        globals()["https_get"] = real_get
+    assert b'"content": "<@123456789012345678> got ganked!"' in sent["data"]
+    assert b'"users": ["123456789012345678"]' in sent["data"] and b"\x89PNGfake" in sent["data"]
+    assert sent["h"]["Content-Type"].startswith("multipart/form-data; boundary=")
+
     # hotkeys can be moved: F8 now toggles, F6 is an ordinary key again
     e.cfg["toggle_vk"] = 0x77
     was = e.enabled
@@ -1793,7 +1960,7 @@ def main():
     threading.Thread(target=engine.hook_loop, args=(started, tray), daemon=True).start()
     threading.Thread(target=engine.clicker_loop, daemon=True).start()
     threading.Thread(target=engine.afk_loop, daemon=True).start()
-    threading.Thread(target=stats_loop, args=(engine,), daemon=True).start()
+    threading.Thread(target=screen_loop, args=(engine, tray), daemon=True).start()
     started.wait(2)
     try:
         run_ui(engine, tray)
