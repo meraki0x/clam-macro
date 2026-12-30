@@ -560,7 +560,7 @@ def in_combat(img, full=None):
 
     def rows(m):  # fraction of each row that is set
         return [v / 255 for v in m.resize((1, hud.height), Image.BOX).tobytes()]
-    rm = mask((132, 42, 42), (172, 78, 78))
+    rm = mask((112, 38, 38), (178, 82, 82))  # the stroke's darker brush texture goes down to ~120,48,48
     red, dark, rd, w = rows(rm), rows(mask((0, 0, 0), (30, 30, 30))), rm.tobytes(), hud.width
 
     def solid(y):  # longest stretch of red on row y, small breaks (name letters) allowed
@@ -1554,7 +1554,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "2.3.3"          # bump for every release; the tag is "v" + VERSION
+VERSION = "2.3.4"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
