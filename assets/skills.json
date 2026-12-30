@@ -1,0 +1,579 @@
+{
+ "_about": "Mighty Omega moves Clam Macro knows by name, used to correct hotbar reading. cooldown is in seconds (null = not known yet). Sources: trello.com/b/xtViADF8 and trello.com/b/yfXmCnzL.",
+ "skills": {
+  "Jaw Breaker": {
+   "kind": "skill",
+   "style": "Advanced Brawling",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Crushing Stomp": {
+   "kind": "skill",
+   "style": "Advanced Brawling",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Jolt Hook": {
+   "kind": "skill",
+   "style": "Advanced Brawling",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Weave": {
+   "kind": "skill",
+   "style": "Advanced Brawling",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Superman Punch": {
+   "kind": "skill",
+   "style": "Advanced Brawling",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Knuckle Blast": {
+   "kind": "skill",
+   "style": "Advanced Brawling",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Jab Rush": {
+   "kind": "skill",
+   "style": "Boxing",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "White Fang": {
+   "kind": "skill",
+   "style": "Boxing",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Corkscrew": {
+   "kind": "skill",
+   "style": "Boxing",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Liver Blow": {
+   "kind": "skill",
+   "style": "Boxing",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Gazelle Punch": {
+   "kind": "skill",
+   "style": "Boxing",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Overhead Counter": {
+   "kind": "skill",
+   "style": "Boxing",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Around the World": {
+   "kind": "skill",
+   "style": "Capoeira",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Leaping Monkey": {
+   "kind": "skill",
+   "style": "Capoeira",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Compact Half-Moon Kick": {
+   "kind": "skill",
+   "style": "Capoeira",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Double Stingray": {
+   "kind": "skill",
+   "style": "Capoeira",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Party Table": {
+   "kind": "skill",
+   "style": "Capoeira",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Chest Thrust": {
+   "kind": "skill",
+   "style": "Karate",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Yamatsuki": {
+   "kind": "skill",
+   "style": "Karate",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Side Kick": {
+   "kind": "skill",
+   "style": "Karate",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "High Kick": {
+   "kind": "skill",
+   "style": "Karate",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Axe Kick": {
+   "kind": "skill",
+   "style": "Karate",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Reverse Heel": {
+   "kind": "skill",
+   "style": "Karate",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Solid Strike": {
+   "kind": "skill",
+   "style": "Karate",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Lion Bite": {
+   "kind": "skill",
+   "style": "Kure",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Eye Slice": {
+   "kind": "skill",
+   "style": "Kure",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Elbow Cut": {
+   "kind": "skill",
+   "style": "Kure",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Removal": {
+   "kind": "skill",
+   "style": "Kure",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Flying Knee": {
+   "kind": "skill",
+   "style": "Muay Thai",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Piercing Elbow": {
+   "kind": "skill",
+   "style": "Muay Thai",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "360 Roundhouse Kick": {
+   "kind": "skill",
+   "style": "Muay Thai",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Roundhouse Kick": {
+   "kind": "skill",
+   "style": "Muay Thai",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Flying Teep": {
+   "kind": "skill",
+   "style": "Muay Thai",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Tiger Bite": {
+   "kind": "skill",
+   "style": "Muay Thai",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Thunderclap": {
+   "kind": "skill",
+   "style": "Raishin",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Lightning Counter": {
+   "kind": "skill",
+   "style": "Raishin",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Lightning Flash": {
+   "kind": "skill",
+   "style": "Raishin",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Striking Palms": {
+   "kind": "skill",
+   "style": "Sumo",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Sumo Throw": {
+   "kind": "skill",
+   "style": "Sumo",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Bear Hug": {
+   "kind": "skill",
+   "style": "Sumo",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Shoulder Bash": {
+   "kind": "skill",
+   "style": "Sumo",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Floor Quake": {
+   "kind": "skill",
+   "style": "Sumo",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Spin Kick": {
+   "kind": "skill",
+   "style": "Taekwondo",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Flying Side Kick": {
+   "kind": "skill",
+   "style": "Taekwondo",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Heel Thrust": {
+   "kind": "skill",
+   "style": "Taekwondo",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Question Mark Kick": {
+   "kind": "skill",
+   "style": "Taekwondo",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Twin Flamingo": {
+   "kind": "skill",
+   "style": "Taekwondo",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Kick Flurry": {
+   "kind": "skill",
+   "style": "Taekwondo",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Body Slam": {
+   "kind": "skill",
+   "style": "Wrestling",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Suplex": {
+   "kind": "skill",
+   "style": "Wrestling",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Forearm Smash": {
+   "kind": "skill",
+   "style": "Wrestling",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Elbow Drop": {
+   "kind": "skill",
+   "style": "Wrestling",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Drop Kick": {
+   "kind": "skill",
+   "style": "Wrestling",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Iron Boulder": {
+   "kind": "skill",
+   "style": "Wrestling",
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Skill Database Trello"
+  },
+  "Shoulder Throw": {
+   "kind": "technique",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello (Challenge of 200)"
+  },
+  "Blast Core": {
+   "kind": "technique",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello (Challenge of 200)"
+  },
+  "Somersault Kick": {
+   "kind": "technique",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello (Challenge of 200)"
+  },
+  "Supreme Fang": {
+   "kind": "technique",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello (Challenge of 200)"
+  },
+  "Boxing": {
+   "kind": "style",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Wrestling": {
+   "kind": "style",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Advanced Brawling": {
+   "kind": "style",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Karate": {
+   "kind": "style",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Muay Thai": {
+   "kind": "style",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Sumo": {
+   "kind": "style",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Capoeira": {
+   "kind": "style",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Taekwondo": {
+   "kind": "style",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Kure": {
+   "kind": "style",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Raishin": {
+   "kind": "style",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Icebreaker": {
+   "kind": "skill",
+   "style": "Taekwondo",
+   "cooldown": null,
+   "notes": "",
+   "source": "seen on a player's hotbar"
+  },
+  "Raging Blow": {
+   "kind": "skill",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "seen on a player's hotbar"
+  },
+  "Push up": {
+   "kind": "item",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "seen on a player's hotbar"
+  },
+  "Squat": {
+   "kind": "item",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Pancakes": {
+   "kind": "item",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "seen on a player's hotbar"
+  },
+  "Donut": {
+   "kind": "item",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "seen on a player's hotbar"
+  },
+  "Protein Shake": {
+   "kind": "item",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "BCCA": {
+   "kind": "item",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Fat Burner": {
+   "kind": "item",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Steak": {
+   "kind": "item",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Omelete": {
+   "kind": "item",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Chicken": {
+   "kind": "item",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Sunny Side up Egg": {
+   "kind": "item",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  },
+  "Steak Fried Rice": {
+   "kind": "item",
+   "style": null,
+   "cooldown": null,
+   "notes": "",
+   "source": "Mighty Omega Info Trello"
+  }
+ }
+}

@@ -33,50 +33,6 @@ def tinted(mask, size, rgb):
     return img
 
 
-TOGGLE_FRAMES = 9  # toggle_0 = off ... toggle_8 = on; the UI plays them as the slide animation
-BG, HOVER = "#06111f", "#11284a"
-
-
-def rgb(c):
-    return tuple(int(c[i:i + 2], 16) for i in (1, 3, 5))
-
-
-def toggle_frame(w, h, t):
-    """Toggle at progress t (0 off, 1 on): knob slides, grey track blends into the icon gradient."""
-    W, H = w * SS, h * SS
-    grad = Image.linear_gradient("L").rotate(90).resize((W, H))
-    on = Image.composite(Image.new("RGBA", (W, H), GRAD_B + (255,)),
-                         Image.new("RGBA", (W, H), GRAD_A + (255,)), grad)
-    track = Image.blend(Image.new("RGBA", (W, H), rgb(OFF) + (255,)), on, t)
-    shape = Image.new("L", (W, H), 0)
-    ImageDraw.Draw(shape).rounded_rectangle((0, 0, W - 1, H - 1), radius=H // 2, fill=255)
-    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    im.paste(track, mask=shape)
-    pad, x = int(H * 0.16), int(t * (W - H))
-    knob_c = tuple(round(a + (b - a) * t) for a, b in zip(rgb("#7f9bb8"), (255, 255, 255)))
-    ImageDraw.Draw(im).ellipse((x + pad, pad, x + H - pad, H - pad), fill=knob_c)
-    return im.resize((w, h), Image.LANCZOS)
-
-
-def corner(r, color, pos):
-    """One anti-aliased rounded corner: page background outside the arc, card colour inside."""
-    R = r * SS
-    im = Image.new("RGBA", (R, R), BG)
-    cx, cy = (R if "l" in pos else 0), (R if "t" in pos else 0)
-    ImageDraw.Draw(im).ellipse((cx - R, cy - R, cx + R, cy + R), fill=color)
-    return im.resize((r, r), Image.LANCZOS)
-
-
-def knob(s):
-    S = s * SS
-    im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    d = ImageDraw.Draw(im)
-    d.ellipse((0, 0, S - 1, S - 1), fill=ACCENT)
-    r = int(S * 0.2)
-    d.ellipse((r, r, S - 1 - r, S - 1 - r), fill="#ffffff")
-    return im.resize((s, s), Image.LANCZOS)
-
-
 ICON_SIZES = [16, 20, 24, 32, 48, 64, 128, 256]
 GRAD_A, GRAD_B = (72, 226, 255), (36, 84, 230)  # sea cyan -> deep blue, top-left to bottom-right
 
@@ -123,11 +79,5 @@ if __name__ == "__main__":
             os.remove(os.path.join(OUT, f))
     for k in (1, 2):
         icon_frame(m, 56 * k).save(os.path.join(OUT, f"logo@{k}x.png"))
-        for i in range(TOGGLE_FRAMES):
-            toggle_frame(44 * k, 24 * k, i / (TOGGLE_FRAMES - 1)).save(os.path.join(OUT, f"toggle_{i}@{k}x.png"))
-        knob(18 * k).save(os.path.join(OUT, f"knob@{k}x.png"))
-        for name, color in (("panel", PANEL), ("hover", HOVER)):
-            for pos in ("tl", "tr", "bl", "br"):
-                corner(12 * k, color, pos).save(os.path.join(OUT, f"corner_{name}_{pos}@{k}x.png"))
     save_icon(m, os.path.join(OUT, "clam.ico"))
     print("assets written to", OUT)
