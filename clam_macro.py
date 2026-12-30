@@ -873,7 +873,10 @@ def hotbar_loop(engine):
     boxes, sigs, find_at, stam_at, fight_at, stam_seen = [], {}, 0.0, 0.0, 0.0, 0.0
     while True:
         c = engine.cfg
-        time.sleep(0.2 if c["skip_cd"] or c["stamina_bar"] else 1)
+        time.sleep(0.2 if (c["skip_cd"] or c["stamina_bar"]) and not c["light_mode"] else 1)
+        if c["light_mode"]:  # no screenshots at all
+            engine.stamina, engine.fighting, engine.frame, boxes = None, False, None, []
+            continue
         try:
             rect = client_rect(find_roblox()) if engine.focused() else None
             if not rect:
@@ -957,7 +960,7 @@ def screen_loop(engine, tray=None):
         time.sleep(1)
         try:
             c = engine.cfg
-            want = c["stat_check"] or c["gank_alert"]
+            want = (c["stat_check"] or c["gank_alert"]) and not c["light_mode"]
             rect = client_rect(find_roblox()) if want and engine.focused() else None
             if not rect:
                 stats_open = fighting = False
@@ -1062,7 +1065,7 @@ def beep(on):
 
 
 # ---- settings --------------------------------------------------------------
-DEFAULTS = {"autorun": False, "autoclick": False, "q_click": False, "only_roblox": True,
+DEFAULTS = {"light_mode": False, "autorun": False, "autoclick": False, "q_click": False, "only_roblox": True,
             "run_hold": 150, "tap_gap": 40, "cps": 15, "burst": 3, "binds": {},
             "anti_afk": False, "afk_vk": VK_AFK, "afk_name": "]",
             "dot": True, "dot_x": 50, "dot_y": 2, "stat_check": True,
@@ -1219,7 +1222,7 @@ class Engine:
         if d in c["slots_off"]:
             return True
         s = self.slots.get(d)
-        return c["skip_cd"] and d != c["style_slot"] and bool(s) and s["state"] == "cooldown"
+        return c["skip_cd"] and not c["light_mode"] and d != c["style_slot"] and bool(s) and s["state"] == "cooldown"
 
     def after_slot(self, d):
         """A slot key just went to the game: plan the click and the trip back to your style."""
@@ -1662,7 +1665,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "2.5.0"          # bump for every release; the tag is "v" + VERSION
+VERSION = "2.6.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -2210,6 +2213,9 @@ def run_ui(engine, tray=None):
     # -- Combat page
     cp = add_tab("Combat", "\u2694", "RUN \u00b7 CLICK \u00b7 DASH")
     left, right = columns(cp)
+    setting(left, "Light mode", "For the smoothest game: stops every screen check (stamina bar, skip moves "
+            "on cooldown, stat check, gank alert, reading the hotbar). Auto-run, the auto-clicker, hold dash, "
+            "keybinds, back to your style and anti-AFK keep working.", "light_mode")
     c = setting(left, "Auto-run", "Hold W and it double-taps for you, so you start running. "
                 "Double-tapping W yourself still works.", "autorun")
     timing = dropdown(c, "Double-tap timing")
@@ -3171,6 +3177,13 @@ def selftest():
     e.chat = True
     assert e.wants_mouse()  # a click closes chat
     e.chat = False
+    e.cfg["skip_cd"] = True
+    e.slots = {"5": {"box": None, "state": "cooldown", "name": ""}}
+    assert e.slot_blocked("5")
+    e.cfg["light_mode"] = True
+    assert not e.slot_blocked("5")  # light mode: no skipping (it needs screen checks)
+    e.cfg["skip_cd"] = e.cfg["light_mode"] = False
+    e.slots = {}
 
     # auto-run: real W passes through; a hold gets an added up + down after run_hold
     e.cfg.update(autorun=True, run_hold=30, tap_gap=15)
