@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw, ImageFilter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "assets")
-ACCENT, OFF, PANEL, LINE = "#ff7a59", "#2d3340", "#161920", (243, 236, 230)
+ACCENT, OFF, PANEL, LINE = "#38c8ff", "#183352", "#0b1b31", (243, 236, 230)
 SS = 4  # supersample factor for anti-aliased shapes
 
 
@@ -34,7 +34,7 @@ def tinted(mask, size, rgb):
 
 
 TOGGLE_FRAMES = 9  # toggle_0 = off ... toggle_8 = on; the UI plays them as the slide animation
-BG, HOVER = "#0e1014", "#1c2029"
+BG, HOVER = "#06111f", "#11284a"
 
 
 def rgb(c):
@@ -53,7 +53,7 @@ def toggle_frame(w, h, t):
     im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     im.paste(track, mask=shape)
     pad, x = int(H * 0.16), int(t * (W - H))
-    knob_c = tuple(round(a + (b - a) * t) for a, b in zip(rgb("#c9cdd6"), (255, 255, 255)))
+    knob_c = tuple(round(a + (b - a) * t) for a, b in zip(rgb("#7f9bb8"), (255, 255, 255)))
     ImageDraw.Draw(im).ellipse((x + pad, pad, x + H - pad, H - pad), fill=knob_c)
     return im.resize((w, h), Image.LANCZOS)
 
@@ -78,7 +78,7 @@ def knob(s):
 
 
 ICON_SIZES = [16, 20, 24, 32, 48, 64, 128, 256]
-GRAD_A, GRAD_B = (255, 122, 89), (139, 61, 255)  # coral -> violet, top-left to bottom-right
+GRAD_A, GRAD_B = (72, 226, 255), (36, 84, 230)  # sea cyan -> deep blue, top-left to bottom-right
 
 
 def icon_frame(mask, size):
@@ -119,7 +119,7 @@ if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     m = logo_mask()
     for f in os.listdir(OUT):  # drop images from older versions so they aren't bundled
-        if f.endswith(".png"):
+        if f.endswith(".png") and not f.startswith("stat_font"):  # stat_font*: real screenshots, keep
             os.remove(os.path.join(OUT, f))
     for k in (1, 2):
         icon_frame(m, 56 * k).save(os.path.join(OUT, f"logo@{k}x.png"))

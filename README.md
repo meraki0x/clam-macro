@@ -6,8 +6,11 @@ Input helper for Roblox combat games (Windows).
 - **Auto-clicker:** hold M1 to keep attacking; a single click sends a short burst.
 - **Hold dash:** hold Q to press Q over and over.
 - **Keybinds:** fire ability slots 1-0 from any key or mouse side button.
+- **Skills:** Clam Macro finds your hotbar and lists your slots by name. Switch slots off so their key does nothing, skip skills that are on cooldown, and go back to your style slot after a skill (after your click, or straight away with Auto use, which clicks for you). Set which key your style is on and both wait times.
+- **Cooldown timers:** use a skill once and Clam Macro times its cooldown and saves it. After that, the seconds left count down over its slot.
+- **Stamina bar:** your stamina as a bar you can drag anywhere on the game, with a mark at 75% where sweating starts and the number underneath.
 - **Anti-AFK:** stops the 20-minute idle kick with one tap every 14 idle minutes. If you are tabbed out it waits for a pause in your typing, flicks Roblox up for a split second, and puts your window back.
-- **On/off dot:** a small dot over Roblox, green when the auto features are on and red when F6 has them off. Place it with two sliders in the More tab.
+- **On/off dot:** a small dot over Roblox, green when the auto features are on and red when F6 has them off. Place it with two sliders in the On screen tab.
 - **Stat check:** open your stats menu in Roblox and Clam Macro saves a picture of it in the Stat check tab. Each new one replaces the last, and it lists how much each stat went up since the check before (unchanged stats left out). Can be turned off.
 - **Gank alert:** an on/off switch in the Ganks tab. While it's on, getting put in combat makes Clam Macro take a screenshot and show a notification. Optionally posts it to a Discord webhook and pings you. Off by default.
 - **F5** shows or hides the menu, **F6** turns the auto features on or off (keybinds stay on). Change both keys in the More tab.

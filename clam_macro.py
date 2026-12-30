@@ -134,6 +134,7 @@ for fn, res, args in [
                                       w.HWND, ctypes.c_void_p]),
     ("DestroyMenu", w.BOOL, [w.HMENU]),
     ("GetCursorPos", w.BOOL, [ctypes.POINTER(w.POINT)]),
+    ("WindowFromPoint", w.HWND, [w.POINT]),
     ("PostMessageW", w.BOOL, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
     ("TranslateMessage", w.BOOL, [ctypes.POINTER(w.MSG)]),
     ("DispatchMessageW", LRESULT, [ctypes.POINTER(w.MSG)]),
@@ -198,6 +199,13 @@ def roblox_focused():
 def own_window_focused():
     pid = w.DWORD()
     user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
+    return pid.value == os.getpid()
+
+
+def own_window_at(pt):
+    """True if the window under this screen point is ours (the menu or an on-screen overlay)."""
+    pid = w.DWORD()
+    user32.GetWindowThreadProcessId(user32.WindowFromPoint(pt), ctypes.byref(pid))
     return pid.value == os.getpid()
 
 
@@ -534,16 +542,19 @@ def record_stats(panel):
     os.replace(STATS_JSON + ".tmp", STATS_JSON)
 
 
+def _rgb_mask(img, lo, hi):
+    """L image: 255 where every channel of an RGB image is within its (lo, hi) range."""
+    from PIL import ImageChops
+    ch = [c.point(lambda v, a=a, b=b: 255 if a <= v <= b else 0) for c, a, b in zip(img.split(), lo, hi)]
+    return ImageChops.multiply(ImageChops.multiply(ch[0], ch[1]), ch[2])
+
+
 def in_combat(img):
     """True if the HUD shows the combat marker: a wide band of muted red right above the black health bar."""
-    from PIL import Image, ImageChops
+    from PIL import Image
     W_, H_ = img.size
     hud = img.convert("RGB").crop((0, 0, int(W_ * 0.7), int(H_ * 0.45))).reduce(2)
-
-    def mask(lo, hi):  # pixels with every channel in its (lo, hi) range
-        ch = [c.point(lambda v, a=a, b=b: 255 if a <= v <= b else 0)
-              for c, a, b in zip(hud.split(), lo, hi)]
-        return ImageChops.multiply(ImageChops.multiply(ch[0], ch[1]), ch[2])
+    mask = lambda lo, hi: _rgb_mask(hud, lo, hi)  # noqa: E731
 
     def rows(m):  # fraction of each row that is set
         return [v / 255 for v in m.resize((1, hud.height), Image.BOX).tobytes()]
@@ -572,6 +583,171 @@ def in_combat(img):
                 max(solid(r) for r in range(top, y)) >= w * 0.15:
             return True
     return False
+
+
+# ---- hotbar: where the slots are, what's on them, which are on cooldown ---------
+SLOT_FILLS = {"ready": (36, 36, 36), "equipped": (71, 55, 23), "cooldown": (108, 45, 45)}
+HOTBAR_TOP = 0.75  # the hotbar sits in the bottom quarter of the game
+
+
+def _fill_masks(img):
+    return {k: _rgb_mask(img, tuple(v - 5 for v in c), tuple(v + 5 for v in c)) for k, c in SLOT_FILLS.items()}
+
+
+def find_hotbar(img):
+    """[(x0, y0, x1, y1)] of the hotbar slots in img coords, left to right; [] if there isn't one."""
+    from PIL import Image, ImageChops
+    W_, H_ = img.size
+    top = int(H_ * HOTBAR_TOP)
+    m = None
+    for mm in _fill_masks(img.convert("RGB").crop((0, top, W_, H_))).values():
+        m = mm if m is None else ImageChops.lighter(m, mm)
+    w_, h_ = m.size
+    rowf = [v / 255 for v in m.resize((1, h_), Image.BOX).tobytes()]
+    rows = [y for y in range(h_) if rowf[y] > 0.08]
+    if not rows:
+        return []
+    runs, a, prev = [], rows[0], rows[0]
+    for y in rows[1:]:  # the slot band; small breaks are the slot text
+        if y - prev > max(3, H_ // 180):
+            runs.append((a, prev))
+            a = y
+        prev = y
+    runs.append((a, prev))
+    y0, y1 = max(runs, key=lambda r: r[1] - r[0])
+    bh = y1 - y0 + 1
+    if bh < H_ * 0.025:
+        return []
+    colf = [v / 255 for v in m.crop((0, y0, w_, y1 + 1)).resize((w_, 1), Image.BOX).tobytes()]
+    slots, x = [], 0
+    while x < w_:
+        if colf[x] > 0.35:
+            a = x
+            while x < w_ and colf[x] > 0.15:  # text dips a column's share, but not this far
+                x += 1
+            if 0.7 * bh <= x - a <= 1.4 * bh:  # slots are square
+                slots.append((a, top + y0, x, top + y1 + 1))
+        x += 1
+    return slots if len(slots) >= 2 else []
+
+
+def slot_states(img, boxes):
+    """'ready', 'equipped' or 'cooldown' for each slot box, by its fill colour."""
+    out = []
+    for b in boxes:
+        counts = {k: m.histogram()[255] for k, m in _fill_masks(img.convert("RGB").crop(b)).items()}
+        out.append(max(counts, key=counts.get))
+    return out
+
+
+def _ocr_lines(img):
+    """Lines of text Windows' built-in text reader sees in an RGB image."""
+    import asyncio
+    from winrt.windows.graphics.imaging import BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap
+    from winrt.windows.media.ocr import OcrEngine
+    from winrt.windows.storage.streams import DataWriter
+    wr = DataWriter()
+    wr.write_bytes(img.convert("RGBA").tobytes())
+    bmp = SoftwareBitmap.create_copy_from_buffer(wr.detach_buffer(), BitmapPixelFormat.RGBA8,
+                                                 img.width, img.height, BitmapAlphaMode.STRAIGHT)
+
+    async def run():
+        return await OcrEngine.try_create_from_user_profile_languages().recognize_async(bmp)
+    return [ln.text for ln in asyncio.run(run()).lines]
+
+
+def parse_slot(lines):
+    """(digit or None, skill name) from the text read off a slot."""
+    words = " ".join(lines).split()
+    digit = words.pop(0) if words and len(words[0]) == 1 and words[0].isdigit() else None
+    name = re.sub(r"[^A-Za-z0-9' ]", "", " ".join(words))
+    return digit, re.sub(r"\s+x\d+$", "", re.sub(r"\s+", " ", name)).strip()  # drop item counts ("x8")
+
+
+def read_slot(img, box):
+    """(digit or None, name) printed on a slot; (None, '') if Windows can't read it."""
+    from PIL import Image, ImageOps
+    x0, y0, x1, y1 = box
+    c = img.crop((x0 - 3, y0, x1 + 3, y1)).convert("L")  # names run to the slot's edges
+    k = max(1, round(200 / c.height))  # the reader wants big letters: dark on light
+    big = ImageOps.expand(ImageOps.invert(c.resize((c.width * k, c.height * k), Image.LANCZOS)), 30, 219)
+    try:
+        return parse_slot(_ocr_lines(big.convert("RGB")))
+    except Exception:  # no text reader on this PC (or no OCR language installed)
+        return None, ""
+
+
+def number_slots(read):
+    """The slot digit of each slot, left to right, from the digits that could be read (None = unread)."""
+    if len(read) == 10:
+        return DIGITS[:]
+    offs = [DIGITS.index(d) - i for i, d in enumerate(read) if d in DIGITS]
+    off = max(set(offs), key=offs.count) if offs else 0
+    return [DIGITS[i + off] if 0 <= i + off < 10 else None for i in range(len(read))]
+
+
+def hud_box(W_, H_):
+    return 0, 0, int(W_ * 0.45), int(H_ * 0.35)
+
+
+def read_stamina(hud):
+    """Stamina % from the blue bar in a crop of the top-left HUD (see hud_box); None if no bar."""
+    from PIL import Image
+    hud = hud.convert("RGB")
+    w_, h_ = hud.size
+    rows = lambda m: [v * w_ / 255 for v in m.resize((1, h_), Image.BOX).tobytes()]  # noqa: E731
+    blue = rows(_rgb_mask(hud, (20, 80, 225), (100, 200, 255)))
+    grey = rows(_rgb_mask(hud, (58, 58, 58), (76, 76, 76)))  # the empty part of the bar
+    best = max(range(h_), key=lambda y: blue[y] + grey[y] if blue[y] >= 1 or grey[y] > w_ * .3 else 0)
+    tot = blue[best] + grey[best]
+    if tot < w_ * .2:
+        return None
+    near = sorted(blue[y] / (blue[y] + grey[y]) for y in range(max(0, best - 3), min(h_, best + 4))
+                  if blue[y] + grey[y] > tot * .8)
+    return round(100 * near[len(near) // 2])
+
+
+def hotbar_loop(engine):
+    """While Roblox is in front: find the slots, read their names, watch cooldowns and stamina."""
+    from PIL import ImageGrab
+    boxes, names_at, find_at, stam_at = [], 0.0, 0.0, 0.0
+    while True:
+        c = engine.cfg
+        busy = (c["style_return"] or c["skip_cd"] or c["slots_off"] or c["cd_timers"] or c["stamina_bar"])
+        time.sleep(0.1 if busy else 1)
+        try:
+            rect = client_rect(find_roblox()) if engine.focused() else None
+            if not rect:
+                continue
+            L, T, Wc, Hc = rect
+            now = time.monotonic()
+            if not boxes or now - find_at > 2:  # where the slots are (and what's on them)
+                find_at = now
+                img = ImageGrab.grab((L, T, L + Wc, T + Hc))
+                found = find_hotbar(img)
+                if not found:
+                    boxes = []
+                    continue
+                states = slot_states(img, found)
+                same = len(found) == len(boxes) and all(abs(a[0] - b[0]) <= 3 for a, b in zip(found, boxes))
+                boxes = found
+                if not same or now - names_at > 10:
+                    names_at = now
+                    engine.update_slots(boxes, states, [read_slot(img, b) for b in boxes], now)
+                else:
+                    engine.update_states(states, now)
+            else:
+                x0, y0, x1 = boxes[0][0], boxes[0][1], boxes[-1][2]
+                strip = ImageGrab.grab((L + x0, T + y0, L + x1, T + boxes[0][3]))
+                engine.update_states(slot_states(strip, [(b[0] - x0, 0, b[2] - x0, b[3] - y0) for b in boxes]),
+                                     now)
+            if c["stamina_bar"] and now - stam_at > 0.2:
+                stam_at = now
+                hb = hud_box(Wc, Hc)
+                engine.stamina = read_stamina(ImageGrab.grab((L + hb[0], T + hb[1], L + hb[2], T + hb[3])))
+        except Exception:
+            log(traceback.format_exc())
+            time.sleep(1)
 
 
 def send_discord(url, user_id, png=None, text=None):
@@ -685,8 +861,13 @@ DEFAULTS = {"autorun": False, "autoclick": False, "q_click": False, "only_roblox
             "anti_afk": False, "afk_vk": VK_AFK, "afk_name": "]",
             "dot": True, "dot_x": 50, "dot_y": 2, "stat_check": True,
             "menu_vk": VK_F5, "menu_name": "F5", "toggle_vk": VK_F6, "toggle_name": "F6",
-            "gank_alert": False, "gank_discord": False, "webhook_url": "", "discord_id": "", "unlocked": False}
-LIMITS = {"afk_vk": (1, 254), "menu_vk": (1, 254), "toggle_vk": (1, 254), "dot_x": (0, 100), "dot_y": (0, 100), "run_hold": (70, 300), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
+            "gank_alert": False, "gank_discord": False, "webhook_url": "", "discord_id": "", "unlocked": False,
+            "style_return": False, "auto_use": False, "skip_cd": False, "style_slot": "1",
+            "use_delay": 40, "return_delay": 90, "slots_off": [], "cd_timers": False, "cooldowns": {},
+            "stamina_bar": False, "stam_num": True, "stam_lock": False, "stam_x": 58, "stam_y": 38,
+            "stam_size": 100}
+LIMITS = {"use_delay": (0, 300), "return_delay": (20, 600), "stam_x": (0, 100), "stam_y": (0, 100),
+          "stam_size": (60, 200), "afk_vk": (1, 254), "menu_vk": (1, 254), "toggle_vk": (1, 254), "dot_x": (0, 100), "dot_y": (0, 100), "run_hold": (70, 300), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
 
 
 def load_cfg(path=None):
@@ -706,6 +887,11 @@ def load_cfg(path=None):
     cfg["binds"] = {d: {"src": b["src"], "name": b["name"]} for d, b in cfg["binds"].items()
                     if d in DIGITS and isinstance(b, dict)
                     and isinstance(b.get("src"), str) and isinstance(b.get("name"), str)}
+    if cfg["style_slot"] not in DIGITS:
+        cfg["style_slot"] = "1"
+    cfg["slots_off"] = [d for d in DIGITS if d in cfg["slots_off"]]
+    cfg["cooldowns"] = {k: float(v) for k, v in cfg["cooldowns"].items()
+                        if isinstance(k, str) and isinstance(v, (int, float)) and 0 < v <= 600}
     return cfg
 
 
@@ -745,6 +931,13 @@ class Engine:
         self.m1 = self.m1_blocked = False
         self.q_held = False              # Q held down for the hold-Q clicker
         self.pending = 0
+        self.slots = {}                  # digit -> {"box", "state", "name", "cd_start"}, from hotbar_loop
+        self.slot_digits = []            # digit of each slot box, left to right (None = unknown)
+        self.stamina = None              # % read off the HUD, None = no bar seen
+        self.slot_press = 0              # counts slot presses, so an old timer can't act on a new one
+        self.await_use = None            # slot_press waiting for your click (auto use off)
+        self.slot_keys = set()           # sources of slot keys down now (auto-repeat) ...
+        self.blocked_keys = set()        # ... and those we swallowed, so their release goes too
         self.wake = threading.Event()
         self.last_cb = kernel32.GetTickCount()
         self.hook_error = None
@@ -780,6 +973,84 @@ class Engine:
     def ready(self):  # the clicker may run
         return self.enabled and not self.chat and self.in_game()
 
+    # -- hotbar (fed by hotbar_loop)
+    def update_slots(self, boxes, states, reads, now):
+        digits = number_slots([d for d, _ in reads])
+        old, new = self.slots, {}
+        for d, b, st, (_, name) in zip(digits, boxes, states, reads):
+            if d is None:
+                continue
+            o = old.get(d, {})
+            if o.get("box") and abs(o["box"][0] - b[0]) <= 3 and (not name or st == "cooldown"):
+                name = o.get("name", "")  # red cooldown text (and our timer over it) read badly: keep the last
+            new[d] = {"box": b, "state": o.get("state", st), "name": name, "cd_start": o.get("cd_start")}
+        self.slots, self.slot_digits = new, digits
+        self.update_states(states, now)
+        self.ui_events.put(("slots", None))
+
+    def update_states(self, states, now):
+        """New fill states of the slot boxes, left to right; times each cooldown and learns its length."""
+        slots = self.slots
+        for d, st in zip(self.slot_digits, states):
+            s = slots.get(d)
+            if not s:
+                continue
+            if st == "cooldown" and s["state"] != "cooldown":
+                s["cd_start"] = now
+            elif st != "cooldown" and s["state"] == "cooldown" and s["cd_start"]:
+                dur, s["cd_start"] = now - s["cd_start"], None
+                cds = self.cfg["cooldowns"]
+                if self.cfg["cd_timers"] and s["name"] and s["name"] not in cds and 0.5 <= dur <= 600:
+                    cds[s["name"]] = round(dur, 1)
+                    self.save()
+                    self.ui_events.put(("slots", None))
+            s["state"] = st
+
+    def cooldown_left(self, d, now=None):
+        """Seconds left on a slot's cooldown, if it's cooling down and its length has been learned."""
+        s = self.slots.get(d)
+        cd = s and self.cfg["cooldowns"].get(s["name"])
+        if not (cd and s["state"] == "cooldown" and s["cd_start"]):
+            return None
+        return max(0.0, cd - ((now or time.monotonic()) - s["cd_start"]))
+
+    # -- skills: disabled slots, skip on cooldown, back to your style
+    def slot_blocked(self, d):
+        c = self.cfg
+        if d in c["slots_off"]:
+            return True
+        s = self.slots.get(d)
+        return c["skip_cd"] and d != c["style_slot"] and bool(s) and s["state"] == "cooldown"
+
+    def after_slot(self, d):
+        """A slot key just went to the game: plan the click and the trip back to your style."""
+        c = self.cfg
+        self.slot_press += 1
+        self.await_use = None
+        if d == c["style_slot"] or not c["style_return"]:
+            return
+        if c["auto_use"]:
+            threading.Thread(target=self._auto_use, args=(self.slot_press,), daemon=True).start()
+        else:
+            self.await_use = self.slot_press
+
+    def _auto_use(self, press):
+        time.sleep(self.cfg["use_delay"] / 1000)
+        if press != self.slot_press:
+            return
+        self.send_mouse(True)
+        time.sleep(0.02)
+        self.send_mouse(False)
+        self._back_to_style(press)
+
+    def _back_to_style(self, press):
+        time.sleep(self.cfg["return_delay"] / 1000)
+        if press == self.slot_press and self.enabled:
+            vk = ord(self.cfg["style_slot"])
+            self.send_key(vk)
+            time.sleep(0.03)
+            self.send_key(vk, True)
+
     # -- capture (click a slot, press a key)
     def _capture_done(self, result):
         digit, self.capture = self.capture, None
@@ -808,6 +1079,11 @@ class Engine:
             return True
         src = f"k{vk}"
         if not down:  # releases are handled even if Roblox lost focus, so nothing sticks
+            self.slot_keys.discard(src)
+            if src in self.blocked_keys:
+                self.blocked_keys.discard(src)
+                self.held.pop(src, None)
+                return True
             tgt = self.held.pop(src, None)
             if tgt:
                 self.send_key(tgt, True)
@@ -825,10 +1101,19 @@ class Engine:
                 self.chat = False
             return False
         tgt = self._src.get(src)
+        d = chr(tgt) if tgt else (chr(vk) if 0x30 <= vk <= 0x39 else None)
+        fresh = d and self.enabled and src not in self.slot_keys
+        if fresh:
+            self.slot_keys.add(src)
+            if self.slot_blocked(d):  # disabled, or on cooldown: you stay on what you have
+                self.blocked_keys.add(src)
+                return True
+        if tgt and src not in self.held:  # (else auto-repeat: swallowed)
+            self.held[src] = tgt
+            self.send_key(tgt)
+        if fresh:
+            self.after_slot(d)  # after the slot key, so an auto-use click can't beat it
         if tgt:
-            if src not in self.held:  # swallow auto-repeat
-                self.held[src] = tgt
-                self.send_key(tgt)
             return True
         if vk == VK_SLASH:
             self.chat = True
@@ -897,6 +1182,9 @@ class Engine:
             return False
         if msg == WM_LBUTTONDOWN:
             self.chat = False  # clicking back into the game closes Roblox chat
+            if self.await_use is not None and self.await_use == self.slot_press:  # you used the skill
+                self.await_use = None
+                threading.Thread(target=self._back_to_style, args=(self.slot_press,), daemon=True).start()
             if not (self.cfg["autoclick"] and self.enabled):
                 return False
             self.m1 = self.m1_blocked = True
@@ -906,8 +1194,12 @@ class Engine:
         src = f"m{xbtn}"
         tgt = None if self.chat else self._src.get(src)
         if tgt and src not in self.held:
+            if self.enabled and self.slot_blocked(chr(tgt)):
+                return True  # its release finds nothing held, and is swallowed too
             self.held[src] = tgt
             self.send_key(tgt)
+            if self.enabled:
+                self.after_slot(chr(tgt))
         return bool(tgt)
 
     def clicker_loop(self):
@@ -1005,7 +1297,8 @@ class Engine:
             m = MSLLHOOKSTRUCT.from_address(lp)
             if m.dwExtraInfo != TAG:
                 self.last_real = time.monotonic()
-            if wp != WM_MOUSEMOVE and m.dwExtraInfo != TAG:
+            if wp != WM_MOUSEMOVE and m.dwExtraInfo != TAG and not (
+                    wp in (WM_LBUTTONDOWN, WM_LBUTTONUP) and own_window_at(m.pt)):
                 try:
                     if self.on_mouse(wp, (m.mouseData >> 16) & 0xFFFF):
                         return 1
@@ -1137,7 +1430,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "1.9.0"          # bump for every release; the tag is "v" + VERSION
+VERSION = "2.0.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -1217,8 +1510,10 @@ def restart_updated():
 
 
 # ---- UI --------------------------------------------------------------------
-BG, PANEL, HOVER, BORDER, TRACK = "#0e1014", "#161920", "#1c2029", "#252a35", "#2d3340"
-TEXT, MUTED, ACCENT, GREEN, AMBER, RED = "#eef0f4", "#8a90a0", "#ff7a59", "#3ddc84", "#ffb84d", "#ff5c5c"
+# ocean theme; BG, PANEL and HOVER must match make_assets.py (the card corners are drawn in them)
+BG, PANEL, HOVER, BORDER, TRACK = "#06111f", "#0b1b31", "#11284a", "#173252", "#183352"
+TEXT, MUTED, ACCENT, GREEN, AMBER, RED = "#e9f5ff", "#7f9bb8", "#38c8ff", "#3ddc97", "#ffc861", "#ff5f6d"
+GLOW, FAINT, NAVHL, BUBBLE = "#1d4f7c", "#3a5675", "#0f3a63", "#5fd4ff"
 TOGGLE_LAST = 8  # assets/toggle_0..8: the slide animation frames from make_assets.py
 
 
@@ -1288,6 +1583,7 @@ def ask_password():
 
 def run_ui(engine, tray=None):
     import math
+    import random
     import tkinter as tk
 
     try:
@@ -1312,8 +1608,9 @@ def run_ui(engine, tray=None):
     except tk.TclError:
         pass
     F = "Segoe UI"
-    F_TITLE, F_H, F_B, F_S = (F + " Semibold", 17), (F + " Semibold", 11), (F + " Semibold", 10), (F, 9)
-    W = 420  # content width (dip)
+    F_H, F_B, F_S = (F + " Semibold", 11), (F + " Semibold", 10), (F, 9)
+    COL = 300                 # width of one content column (dip)
+    WRAP = px(COL - 100)      # description text beside a toggle
     cfg = engine.cfg
 
     # -- animation: one running animation per key; starting a new one cancels the old
@@ -1351,6 +1648,7 @@ def run_ui(engine, tray=None):
             c = tk.Label(f, image=images[f"corner_panel_{pos}"], bd=0, bg=BG)
             c.place(**kw)
             f.corners.append((c, pos))
+        tk.Frame(f, bg=GLOW, height=1).place(x=px(12), y=0, relwidth=1, width=-px(24))  # light along the top
         return f
 
     def set_card_bg(f, parts, hot):
@@ -1359,104 +1657,109 @@ def run_ui(engine, tray=None):
         for c, pos in f.corners:
             c.config(image=images[f"corner_{'hover' if hot else 'panel'}_{pos}"])
 
-    # -- header
-    head = tk.Frame(root, bg=BG)
-    head.pack(fill="x", padx=px(20), pady=(px(18), px(12)))
-    tk.Label(head, image=images["logo"], bg=BG).pack(side="left")
-    tbox = tk.Frame(head, bg=BG)
-    tbox.pack(side="left", padx=(px(14), 0))
-    tk.Label(tbox, text="Clam Macro", font=F_TITLE, bg=BG, fg=TEXT).pack(anchor="w")
-    srow = tk.Frame(tbox, bg=BG)
-    srow.pack(anchor="w")
-    dot = tk.Label(srow, text="\u25cf", font=F_B, bg=BG, fg=MUTED)
-    dot.pack(side="left")
-    status = tk.Label(srow, text="", font=F_B, bg=BG, fg=MUTED)
-    status.pack(side="left", padx=(px(4), 0))
-
-    # -- tabs with a sliding underline
-    tabbar = tk.Frame(root, bg=BG)
-    tabbar.pack(fill="x", padx=px(20))
-    tk.Frame(root, bg=BORDER, height=1).pack(fill="x", padx=px(20))
-    underline = tk.Frame(tabbar, bg=ACCENT, height=px(2))
-    body = tk.Frame(root, bg=BG)
-    body.pack(fill="both", expand=True, padx=px(20), pady=px(14))
+    # -- layout: sidebar | main (header, pages, footer)
+    SIDE = px(196)
+    side = tk.Canvas(root, width=SIDE, height=px(650), bg=BG, highlightthickness=0)
+    side.pack(side="left", fill="y")
+    main = tk.Frame(root, bg=BG)
+    main.pack(side="left", fill="both", expand=True, padx=(px(24), px(22)), pady=(px(18), px(8)))
+    head = tk.Frame(main, bg=BG)
+    head.pack(fill="x")
+    title = tk.Label(head, text="", font=(F + " Black", 22), bg=BG, fg=TEXT)
+    title.pack(anchor="w")
+    subtitle = tk.Label(head, text="", font=(F + " Semibold", 8), bg=BG, fg=ACCENT)
+    subtitle.pack(anchor="w")
+    wave = tk.Canvas(head, height=px(6), bg=BG, highlightthickness=0)
+    wave.pack(fill="x", pady=(px(4), px(12)))
+    body = tk.Frame(main, bg=BG)
+    body.pack(fill="both", expand=True)
     body.columnconfigure(0, weight=1)
-    tabs, current, ul = {}, [None], [0.0, 0.0]
+    hot_lbl = tk.Label(main, text="", font=F_S, bg=BG, fg=FAINT)  # filled in by refresh_slots
+    hot_lbl.pack(anchor="w", pady=(px(4), 0))
 
-    def show(name):
-        current[0] = name
-        for n, (lbl, page) in tabs.items():
-            lbl.config(fg=TEXT if n == name else MUTED)
-        tabs[name][1].tkraise()  # pages share one grid cell, so the window never resizes
-        root.update_idletasks()
-        lbl = tabs[name][0]
-        # reqwidth: before the window is first drawn, winfo_width is still 1
-        x0, w0, x1, w1 = ul[0], ul[1], lbl.winfo_x(), lbl.winfo_reqwidth()
+    tabs, current = {}, [None]
+    SUBS = {}
 
-        def step(t):
-            ul[:] = [x0 + (x1 - x0) * t, w0 + (w1 - w0) * t]
-            underline.place(x=int(ul[0]), rely=1, anchor="sw", width=max(1, int(ul[1])))
-        if not w0:
-            step(1)
-        else:
-            animate("tab", 240, step)
+    def columns(page):
+        page.columnconfigure(0, weight=1, uniform="col", minsize=px(COL))
+        page.columnconfigure(1, weight=1, uniform="col", minsize=px(COL))
+        left, right = tk.Frame(page, bg=BG), tk.Frame(page, bg=BG)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, px(7)))
+        right.grid(row=0, column=1, sticky="nsew", padx=(px(7), 0))
+        return left, right
 
-    def add_tab(name):
-        lbl = tk.Label(tabbar, text=name, font=F_H, bg=BG, fg=MUTED, cursor="hand2")
-        lbl.pack(side="left", padx=(0, px(22)), pady=(0, px(8)))
-        lbl.bind("<Button-1>", lambda e: show(name))
-        lbl.bind("<Enter>", lambda e: lbl.config(fg=TEXT if current[0] == name else "#c4c9d4"))
-        lbl.bind("<Leave>", lambda e: lbl.config(fg=TEXT if current[0] == name else MUTED))
+    def add_tab(name, icon, sub):
         page = tk.Frame(body, bg=BG)
-        page.grid(row=0, column=0, sticky="nsew")
-        tabs[name] = (lbl, page)
+        page.grid(row=0, column=0, sticky="nsew")  # pages share one cell, so the window never resizes
+        tabs[name] = (page, icon)
+        SUBS[name] = sub
         return page
 
-    def card(parent):
+    def card(parent, pad=14):
         outer = rounded(parent)
-        outer.pack(fill="x", pady=(0, px(10)))
+        outer.pack(fill="x", pady=(0, px(12)))
         inner = tk.Frame(outer, bg=PANEL)
-        inner.pack(fill="x", padx=px(16), pady=px(14))
+        inner.pack(fill="x", padx=px(16), pady=px(pad))
         return inner
 
-    def toggle(parent, key):
-        pos = [float(TOGGLE_LAST if cfg[key] else 0)]
-        lbl = tk.Label(parent, bg=PANEL, cursor="hand2", bd=0, image=images[f"toggle_{int(pos[0])}"])
+    def toggle(parent, key=None, get=None, put=None, bg=PANEL):
+        """An animated on/off switch for cfg[key], or for any get()/put(value) pair."""
+        get = get or (lambda: cfg[key])
+        pos = [float(TOGGLE_LAST if get() else 0)]
+        lbl = tk.Label(parent, bg=bg, cursor="hand2", bd=0, image=images[f"toggle_{int(pos[0])}"])
 
-        def flip(_):
-            cfg[key] = not cfg[key]
-            if key == "autorun" and not cfg[key]:
-                engine.release_all()
-            engine.save()
-            a, b = pos[0], float(TOGGLE_LAST if cfg[key] else 0)
+        def slide():
+            a, b = pos[0], float(TOGGLE_LAST if get() else 0)
 
             def step(t):
                 pos[0] = a + (b - a) * t
                 lbl.config(image=images[f"toggle_{round(pos[0])}"])
-            animate(("toggle", key), 200, step)
+            animate(("toggle", id(lbl)), 200, step)
+
+        def flip(_):
+            if put:
+                put(not get())
+            else:
+                cfg[key] = not cfg[key]
+                if key == "autorun" and not cfg[key]:
+                    engine.release_all()
+            engine.save()
+            slide()
         lbl.bind("<Button-1>", flip)
+        lbl.slide = slide
         return lbl
 
-    def setting(parent, title, desc, key):
+    def line(parent):
+        tk.Frame(parent, bg=BORDER, height=1).pack(fill="x", pady=px(10))
+
+    def toggle_row(parent, title_, desc, key, first=False):
+        """Title, small description and a switch on the right; a hairline between rows."""
+        if not first:
+            line(parent)
+        row = tk.Frame(parent, bg=PANEL)
+        row.pack(fill="x")
+        toggle(row, key).pack(side="right", padx=(px(10), 0))
+        tk.Label(row, text=title_, font=F_H, bg=PANEL, fg=TEXT).pack(anchor="w")
+        if desc:
+            tk.Label(row, text=desc, font=F_S, bg=PANEL, fg=MUTED, justify="left",
+                     wraplength=WRAP).pack(anchor="w", pady=(px(2), 0))
+        return row
+
+    def setting(parent, title_, desc, key):
         c = card(parent)
-        top = tk.Frame(c, bg=PANEL)
-        top.pack(fill="x")
-        tk.Label(top, text=title, font=F_H, bg=PANEL, fg=TEXT).pack(side="left")
-        toggle(top, key).pack(side="right")
-        tk.Label(c, text=desc, font=F_S, bg=PANEL, fg=MUTED, justify="left",
-                 wraplength=px(W - 90)).pack(anchor="w", pady=(px(4), 0))
+        toggle_row(c, title_, desc, key, first=True)
         return c
 
-    def slider(parent, label, unit, key):
+    def slider(parent, label, unit, key, on_change=None):
         lo, hi = LIMITS[key]
         row = tk.Frame(parent, bg=PANEL)
-        row.pack(fill="x", pady=(px(12), 0))
+        row.pack(fill="x", pady=(px(10), 0))
         tk.Label(row, text=label, font=F_S, bg=PANEL, fg=TEXT).pack(side="left")
         val = tk.Label(row, text=f"{cfg[key]} {unit}", font=F_B, bg=PANEL, fg=ACCENT)
         val.pack(side="right")
-        cw, ch, pad = px(W - 34), px(24), px(10)
+        cw, ch, pad = px(COL - 34), px(24), px(10)
         cv = tk.Canvas(parent, width=cw, height=ch, bg=PANEL, highlightthickness=0, cursor="hand2")
-        cv.pack(fill="x", pady=(px(4), 0))
+        cv.pack(fill="x", pady=(px(2), 0))
         xof = lambda v: pad + (v - lo) / (hi - lo) * (cw - 2 * pad)  # noqa: E731
         shown = [float(cfg[key])]  # drawn position, glides toward the real value
 
@@ -1471,6 +1774,8 @@ def run_ui(engine, tray=None):
             v = round(lo + min(1, max(0, (e.x - pad) / (cw - 2 * pad))) * (hi - lo))
             cfg[key] = v
             val.config(text=f"{v} {unit}")
+            if on_change:
+                on_change()
             a = shown[0]
 
             def step(t):
@@ -1486,8 +1791,8 @@ def run_ui(engine, tray=None):
         cv.bind("<ButtonRelease-1>", lambda e: engine.save())
         draw()
 
-    def dropdown(parent, title):
-        hdr = tk.Label(parent, text="\u25b8  " + title, font=F_B, bg=PANEL, fg=MUTED, cursor="hand2")
+    def dropdown(parent, title_):
+        hdr = tk.Label(parent, text="\u25b8  " + title_, font=F_B, bg=PANEL, fg=MUTED, cursor="hand2")
         hdr.pack(anchor="w", pady=(px(10), 0))
         holder = tk.Frame(parent, bg=PANEL, height=1)
         holder.pack_propagate(False)  # we animate its height to slide the contents open
@@ -1498,7 +1803,7 @@ def run_ui(engine, tray=None):
 
         def flip(_=None):
             is_open[0] = not is_open[0]
-            hdr.config(text=("\u25be  " if is_open[0] else "\u25b8  ") + title, fg=TEXT)
+            hdr.config(text=("\u25be  " if is_open[0] else "\u25b8  ") + title_, fg=TEXT)
             if is_open[0] and not holder.winfo_ismapped():
                 holder.config(height=1)
                 holder.pack(fill="x", after=hdr)
@@ -1508,35 +1813,134 @@ def run_ui(engine, tray=None):
             def done():
                 if not is_open[0]:
                     holder.pack_forget()
-            animate(("dropdown", title), 240, lambda t: holder.config(height=max(1, int(h0 + (h1 - h0) * t))),
+            animate(("dropdown", title_), 240, lambda t: holder.config(height=max(1, int(h0 + (h1 - h0) * t))),
                     done)
         hdr.bind("<Button-1>", flip)
         return inner
 
-    # -- Settings page
-    sp = add_tab("Settings")
-    c = setting(sp, "Auto-run", "Hold W and Clam Macro double-taps it for you, so you start running. "
-                "Double-tapping W yourself still works normally.", "autorun")
+    def note(parent, text):
+        tk.Label(parent, text=text, font=F_S, bg=BG, fg=MUTED, justify="left",
+                 wraplength=px(COL - 8)).pack(anchor="w", pady=(0, px(8)))
+
+    # -- Combat page
+    cp = add_tab("Combat", "\u2694", "RUN \u00b7 CLICK \u00b7 DASH")
+    left, right = columns(cp)
+    c = setting(left, "Auto-run", "Hold W and it double-taps for you, so you start running. "
+                "Double-tapping W yourself still works.", "autorun")
     timing = dropdown(c, "Double-tap timing")
     slider(timing, "Hold before it runs", "ms", "run_hold")
     slider(timing, "Time until second press", "ms", "tap_gap")
-    c = setting(sp, "Auto-clicker", "Hold M1 to keep attacking. A single click also sends a quick "
-                "burst, so laggy clicks still land.", "autoclick")
+    setting(left, "Only in Roblox", "Ignore everything unless the Roblox window is focused. Turn off "
+            "only if your game isn't detected.", "only_roblox")
+    c = setting(right, "Auto-clicker", "Hold M1 to keep attacking. A single click sends a quick burst, "
+                "so laggy clicks still land.", "autoclick")
     slider(c, "Clicks per second", "", "cps")
     slider(c, "Clicks per single click", "", "burst")
-    tk.Frame(c, bg=BORDER, height=1).pack(fill="x", pady=(px(16), px(12)))
-    qrow = tk.Frame(c, bg=PANEL)
-    qrow.pack(fill="x")
-    tk.Label(qrow, text="Hold dash", font=F_B, bg=PANEL, fg=TEXT).pack(side="left")
-    toggle(qrow, "q_click").pack(side="right")
-    tk.Label(c, text="While you hold Q, it presses Q over and over at the speed above, with no burst.",
-             font=F_S, bg=PANEL, fg=MUTED, justify="left",
-             wraplength=px(W - 90)).pack(anchor="w", pady=(px(4), 0))
-    setting(sp, "Only in Roblox", "Ignore everything unless the Roblox window is focused. Turn off "
-            "only if your game isn't detected.", "only_roblox")
+    toggle_row(c, "Hold dash", "While you hold Q it presses Q over and over at the speed above.", "q_click")
+
+    # -- Skills page
+    kp_ = add_tab("Skills", "\u26a1", "BACK TO YOUR STYLE")
+    left, right = columns(kp_)
+    c = card(left)
+    toggle_row(c, "Back to your style", "After a skill it switches back to your style slot.",
+               "style_return", first=True)
+    toggle_row(c, "Skip moves on cooldown", "Their key does nothing, so you stay in your style.", "skip_cd")
+    toggle_row(c, "Auto use", "One key press switches to the skill and clicks it for you.", "auto_use")
+    c = card(left)
+    srow = tk.Frame(c, bg=PANEL)
+    srow.pack(fill="x")
+    tk.Label(srow, text="Your style is on key", font=F_H, bg=PANEL, fg=TEXT).pack(side="left")
+    step_box = tk.Frame(srow, bg=BG)
+    step_box.pack(side="right")
+
+    def bump(n):
+        i = (DIGITS.index(cfg["style_slot"]) + n) % 10
+        cfg["style_slot"] = DIGITS[i]
+        engine.save()
+        style_lbl.config(text=cfg["style_slot"])
+        animate("style", 400, lambda t: style_lbl.config(fg=mix(GREEN, ACCENT, t)))
+        refresh_skills()
+    for txt, n in (("\u2212", -1), (None, 0), ("+", 1)):
+        if txt is None:
+            style_lbl = tk.Label(step_box, text=cfg["style_slot"], font=(F + " Semibold", 12), bg=BG,
+                                 fg=ACCENT, width=3)
+            style_lbl.pack(side="left")
+            continue
+        b = tk.Label(step_box, text=txt, font=(F + " Semibold", 12), bg=BG, fg=MUTED, cursor="hand2",
+                     padx=px(8))
+        b.pack(side="left")
+        b.bind("<Button-1>", lambda e, n=n: bump(n))
+        hover_fg(b, MUTED, TEXT)
+    c = card(left)
+    tk.Label(c, text="Timing", font=F_H, bg=PANEL, fg=TEXT).pack(anchor="w")
+    slider(c, "Auto use: click after", "ms", "use_delay")
+    slider(c, "Go back to the style after", "ms", "return_delay")
+    note(left, "Turn off the game's own auto use, or you'll attack twice with every skill. If a skill gets "
+         "cut short, raise the second time.")
+
+    c = card(right)
+    top = tk.Frame(c, bg=PANEL)
+    top.pack(fill="x", pady=(0, px(6)))
+    tk.Label(top, text="Your slots", font=F_H, bg=PANEL, fg=TEXT).pack(side="left")
+    tk.Label(top, text="On", font=F_S, bg=PANEL, fg=MUTED).pack(side="right", padx=(0, px(10)))
+    skill_rows = {}
+
+    def slot_on(d):
+        return d not in cfg["slots_off"]
+
+    def set_slot(d, on):
+        cfg["slots_off"] = [x for x in DIGITS if (x in cfg["slots_off"] and x != d) or (x == d and not on)]
+
+    def forget_cd(d):
+        s = engine.slots.get(d)
+        if s and cfg["cooldowns"].pop(s["name"], None) is not None:
+            engine.save()
+            refresh_skills()
+
+    for d in DIGITS:
+        row = tk.Frame(c, bg=PANEL)
+        row.pack(fill="x", pady=px(3))
+        badge = tk.Label(row, text=d, font=(F + " Semibold", 10), bg=BG, fg=ACCENT, width=3, pady=px(3))
+        badge.pack(side="left")
+        state = tk.Label(row, text="\u25cf", font=(F, 7), bg=PANEL, fg=FAINT)
+        state.pack(side="left", padx=(px(8), px(4)))
+        nm = tk.Label(row, text="", font=F_B, bg=PANEL, fg=TEXT, anchor="w")
+        nm.pack(side="left")
+        right_part = tk.Frame(row, bg=PANEL)
+        right_part.pack(side="right")
+        sw = toggle(right_part, get=lambda d=d: slot_on(d), put=lambda v, d=d: set_slot(d, v))
+        style_tag = tk.Label(right_part, text="Style", font=F_B, bg=PANEL, fg=ACCENT, padx=px(8))
+        cd = tk.Label(row, text="", font=F_S, bg=PANEL, fg=MUTED, cursor="hand2")
+        cd.pack(side="right", padx=(0, px(10)))
+        cd.bind("<Button-3>", lambda e, d=d: forget_cd(d))
+        skill_rows[d] = {"name": nm, "state": state, "cd": cd, "sw": sw, "style": style_tag, "badge": badge}
+
+    def refresh_skills():
+        seen = bool(engine.slots)
+        now = time.monotonic()
+        for d, r in skill_rows.items():
+            s = engine.slots.get(d)
+            style = d == cfg["style_slot"]
+            r["name"].config(text=(s["name"] or f"Slot {d}") if s else ("Empty" if seen else f"Slot {d}"),
+                             fg=TEXT if s else MUTED)
+            col = {"ready": GREEN, "equipped": AMBER, "cooldown": RED}.get(s["state"]) if s else FAINT
+            r["state"].config(fg=col)
+            left_ = engine.cooldown_left(d, now)
+            cdv = s and cfg["cooldowns"].get(s["name"])
+            r["cd"].config(text=f"{left_:.1f}s" if left_ is not None else (f"{cdv:g}s" if cdv else ""),
+                           fg=RED if left_ is not None else MUTED)
+            if style:
+                r["sw"].pack_forget()
+                r["style"].pack(side="right")
+            else:
+                r["style"].pack_forget()
+                r["sw"].pack(side="right")
+            r["badge"].config(bg=mix(BG, ACCENT, 0.18) if style else BG)
+    note(right, "Open Roblox and your hotbar shows up here by itself. A switched-off slot does nothing, so "
+         "you keep what you have. Right-click a cooldown time to record it again.")
 
     # -- Keybinds page
-    kp = add_tab("Keybinds")
+    kp = add_tab("Keybinds", "\u2328", "ANY KEY \u00b7 ANY SLOT")
     tk.Label(kp, text="Click a slot, then press the key you want to fire it.",
              font=F_B, bg=BG, fg=TEXT).pack(anchor="w")
     tk.Label(kp, text="Esc cancels  \u00b7  Backspace or right-click clears  \u00b7  "
@@ -1563,10 +1967,10 @@ def run_ui(engine, tray=None):
     for i, d in enumerate(DIGITS):
         f = rounded(grid)
         f.config(cursor="hand2")
-        f.grid(row=i % 5, column=i // 5, sticky="ew", padx=(0 if i < 5 else px(5), px(5) if i < 5 else 0),
+        f.grid(row=i % 5, column=i // 5, sticky="ew", padx=(0 if i < 5 else px(7), px(7) if i < 5 else 0),
                pady=(0, px(10)))
         badge = tk.Label(f, text=d, font=(F + " Semibold", 14), bg=BG, fg=ACCENT, width=2)
-        badge.pack(side="left", padx=px(12), pady=px(12), ipady=px(2))
+        badge.pack(side="left", padx=px(12), pady=px(10), ipady=px(2))
         col = tk.Frame(f, bg=PANEL)
         col.pack(side="left", fill="x", expand=True)
         sub = tk.Label(col, text=f"Slot {d}", font=F_S, bg=PANEL, fg=MUTED)
@@ -1579,7 +1983,7 @@ def run_ui(engine, tray=None):
             wdg.bind("<Button-3>", lambda e, d=d: clear_slot(d))
             wdg.bind("<Enter>", lambda e, f=f, p=parts: set_card_bg(f, p, True))
             wdg.bind("<Leave>", lambda e, f=f, p=parts: set_card_bg(f, p, False))
-        slots[d] = {"name": name, "badge": badge}
+        slots[d] = {"name": name, "badge": badge, "sub": sub}
 
     def refresh_slots():
         for which, btn in key_btns.items():
@@ -1588,6 +1992,8 @@ def run_ui(engine, tray=None):
                        "on / off  \u00b7  X keeps it in the tray")
         for d, s in slots.items():
             b = cfg["binds"].get(d)
+            sk = engine.slots.get(d)
+            s["sub"].config(text=f"Slot {d}" + (f"  \u00b7  {sk['name']}" if sk and sk["name"] else ""))
             if engine.capture != d:
                 s["badge"].config(bg=BG, fg=ACCENT)
                 s["name"].config(text=b["name"] if b else "Not set", fg=TEXT if b else MUTED)
@@ -1606,77 +2012,37 @@ def run_ui(engine, tray=None):
         refresh_slots()
     clear_all.bind("<Button-1>", do_clear_all)
 
-    hot_lbl = tk.Label(root, text="", font=F_S, bg=BG, fg="#4a5060")  # filled in by refresh_slots
-    hot_lbl.pack(pady=(0, px(2)))
-    upd = tk.Label(root, text=f"v{VERSION}", font=F_S, bg=BG, fg=MUTED)
-    upd.pack(pady=(0, px(10)))
-
-    # -- Anti-AFK page (own tab: Settings is already as tall as a 1080p screen)
-    ap = add_tab("More")
-    key_btns = {}  # capture id -> its key button: "afk", "menu", "toggle"
-
-    def key_row(parent, label, which):
-        row = tk.Frame(parent, bg=PANEL)
-        row.pack(fill="x", pady=(px(12), 0))
-        tk.Label(row, text=label, font=F_B, bg=PANEL, fg=TEXT).pack(side="left")
-        btn = tk.Label(row, text="", font=F_B, bg=BG, fg=ACCENT, cursor="hand2", padx=px(12), pady=px(4))
-        btn.pack(side="right")
-        btn.bind("<Button-1>", lambda e: click_slot(which))
-        key_btns[which] = btn
-    c = setting(ap, "On/off dot", "A small dot over Roblox: green when the auto features are on, red "
-                "when the on/off hotkey has them off. It can't be clicked, so it never gets in the way.", "dot")
+    # -- On screen page
+    op = add_tab("On screen", "\u25ce", "STAMINA \u00b7 TIMERS \u00b7 DOT")
+    left, right = columns(op)
+    c = card(left)
+    toggle_row(c, "Stamina bar", "Your stamina next to you. Drag it wherever you want it.", "stamina_bar",
+               first=True)
+    toggle_row(c, "Show the number", "Percent, under the bar.", "stam_num")
+    toggle_row(c, "Lock in place", "Clicks go straight through it to the game.", "stam_lock")
+    slider(c, "Size", "%", "stam_size")
+    c = card(left)
+    prev_row = tk.Frame(c, bg=PANEL)
+    prev_row.pack(fill="x")
+    PW, PH = px(22), px(96)
+    preview = tk.Canvas(prev_row, width=PW + px(4), height=PH + px(4), bg=PANEL, highlightthickness=0)
+    preview.pack(side="left")
+    pv_txt = tk.Label(prev_row, text="", font=F_B, bg=PANEL, fg=TEXT, justify="left", wraplength=px(COL - 90))
+    pv_txt.pack(side="left", padx=(px(14), 0))
+    tk.Label(c, text="The light mark at 75% is where you start sweating. Below 20% the bar turns red.",
+             font=F_S, bg=PANEL, fg=MUTED, justify="left", wraplength=px(COL - 34)).pack(anchor="w",
+                                                                                   pady=(px(8), 0))
+    c = setting(right, "Cooldown timers", "Use a skill once and Clam Macro times its cooldown. After that, "
+                "the seconds left count down over its slot. Each skill is timed once and saved.", "cd_timers")
+    c = setting(right, "On/off dot", "A small dot over Roblox: green when the auto features are on, red "
+                "when they're off. It can't be clicked.", "dot")
     slider(c, "Left to right", "%", "dot_x")
     slider(c, "Top to bottom", "%", "dot_y")
-    c = setting(ap, "Anti-AFK", "Stops the 20-minute idle kick. After 14 minutes with no input in Roblox "
-                "it taps a key. If you're tabbed out, it waits until you stop typing for 3 s, flicks "
-                "Roblox up for a split second, then puts your window back.", "anti_afk")
-    key_row(c, "Key it taps", "afk")
-    c = card(ap)
-    tk.Label(c, text="Hotkeys", font=F_H, bg=PANEL, fg=TEXT).pack(anchor="w")
-    tk.Label(c, text="Click a key, then press the new one. They work anywhere, even with Roblox "
-             "in the background.", font=F_S, bg=PANEL, fg=MUTED, justify="left",
-             wraplength=px(W - 90)).pack(anchor="w", pady=(px(4), 0))
-    key_row(c, "Show / hide menu", "menu")
-    key_row(c, "Auto features on / off", "toggle")
-
-    # -- the on/off dot: a click-through window that follows the Roblox window
-    DOT, KEY = px(12), "#010203"  # KEY: colour made see-through
-    dotwin = tk.Toplevel(root, bg=KEY)
-    dotwin.overrideredirect(True)
-    dotwin.attributes("-topmost", True)
-    dotwin.attributes("-transparentcolor", KEY)
-    dcv = tk.Canvas(dotwin, width=DOT, height=DOT, bg=KEY, highlightthickness=0)
-    dcv.pack()
-    oval = dcv.create_oval(1, 1, DOT - 1, DOT - 1, fill=GREEN, outline="#000000")
-    dotwin.update_idletasks()
-    dot_hwnd = user32.GetParent(dotwin.winfo_id())
-    # layered + transparent (clicks go through) + tool window (no taskbar) + never takes focus
-    user32.SetWindowLongW(dot_hwnd, -20, user32.GetWindowLongW(dot_hwnd, -20) | 0x80000 | 0x20 | 0x80 | 0x8000000)
-    dotwin.withdraw()
-    dot_state = [None]  # (x, y, colour) currently shown, None = hidden
-
-    def update_dot():
-        rbx = find_roblox() if cfg["dot"] else 0
-        # over Roblox while you play, and while the menu is open so you can place it
-        rect = client_rect(rbx) if rbx and user32.GetForegroundWindow() in (rbx, mine()) else None
-        if not rect:
-            if dot_state[0]:
-                dotwin.withdraw()
-                dot_state[0] = None
-            return
-        x, y = dot_pos(rect, cfg["dot_x"], cfg["dot_y"], DOT)
-        state = (x, y, GREEN if engine.enabled else RED)
-        if state != dot_state[0]:
-            if not dot_state[0]:
-                dotwin.deiconify()
-                dotwin.attributes("-topmost", True)
-            dotwin.geometry(f"+{x}+{y}")
-            dcv.itemconfig(oval, fill=state[2])
-            dot_state[0] = state
 
     # -- Stat check page
-    stp = add_tab("Stat check")
-    setting(stp, "Auto stat check", "Open your stats menu in Roblox and Clam Macro saves a picture of "
+    stp = add_tab("Stat check", "\u2261", "YOUR GAINS")
+    left, right = columns(stp)
+    setting(left, "Auto stat check", "Open your stats menu in Roblox and Clam Macro saves a picture of "
             "it here. Each new one replaces the last.", "stat_check")
 
     def picture(parent, path, empty, max_h):
@@ -1684,7 +2050,7 @@ def run_ui(engine, tray=None):
         when = tk.Label(parent, text="", font=F_S, bg=BG, fg=MUTED)
         when.pack(anchor="w", pady=(0, px(6)))
         img = tk.Label(parent, bg=BG)
-        img.pack()
+        img.pack(anchor="w")
         keep = [None]  # tk drops an image nobody holds
 
         def load():
@@ -1695,18 +2061,20 @@ def run_ui(engine, tray=None):
             except (OSError, ImportError):
                 when.config(text=empty)
                 return
-            k = min(px(W - 40) / im.width, px(max_h) / im.height, 1.5)
-            im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
+            k_ = min(px(COL) / im.width, px(max_h) / im.height, 1.5)
+            im = im.resize((max(1, round(im.width * k_)), max(1, round(im.height * k_))), Image.LANCZOS)
             keep[0] = ImageTk.PhotoImage(im)
             img.config(image=keep[0])
             when.config(text="Taken " + time.strftime("%b %#d, %#I:%M %p", time.localtime(os.path.getmtime(path))))
         load()
         return load
-    gains_head = tk.Label(stp, text="", font=F_B, bg=BG, fg=TEXT, anchor="w")
+    gc = card(left)
+    gains_head = tk.Label(gc, text="", font=F_H, bg=PANEL, fg=TEXT, anchor="w", justify="left",
+                          wraplength=px(COL - 34))
     gains_head.pack(fill="x")
-    gains_lbl = tk.Label(stp, text="", font=F_S, bg=BG, fg=GREEN, justify="left", anchor="w",
-                         wraplength=px(W - 40))
-    gains_lbl.pack(fill="x", pady=(px(2), px(8)))
+    gains_lbl = tk.Label(gc, text="", font=F_B, bg=PANEL, fg=GREEN, justify="left", anchor="w",
+                         wraplength=px(COL - 34))
+    gains_lbl.pack(fill="x", pady=(px(6), 0))
 
     def load_gains():
         try:
@@ -1714,35 +2082,35 @@ def run_ui(engine, tray=None):
                 d = json.load(f)
         except (OSError, ValueError):
             d = None
-        body, col = "", GREEN
+        body_, col_ = "", GREEN
         if not d:
-            head = ""
+            head_ = "No stat checks yet."
         elif not d.get("read"):
-            head = "Couldn't read the numbers on this one, so no gains."
+            head_ = "Couldn't read the numbers on this one, so no gains."
         elif d.get("gains") is None:
-            head = "First check saved: gains show from your next one."
+            head_ = "First check saved: gains show from your next one."
         else:
-            head = "Gains since " + time.strftime("%b %#d, %#I:%M %p", time.localtime(d["since"]))
+            head_ = "Gains since " + time.strftime("%b %#d, %#I:%M %p", time.localtime(d["since"]))
             g = d["gains"]
-            body = "   \u00b7   ".join(f"{k} {v:+,.2f}".rstrip("0").rstrip(".") for k, v in g.items()) \
+            body_ = "\n".join(f"{k_}  {v:+,.2f}".rstrip("0").rstrip(".") for k_, v in g.items()) \
                 or "No change since last check."
-            col = GREEN if g and min(g.values()) > 0 else TEXT
-        gains_head.config(text=head)
-        gains_lbl.config(text=body, fg=col)
-        gains_lbl.pack(fill="x", pady=(px(2), px(8))) if body else gains_lbl.pack_forget()
+            col_ = GREEN if g and min(g.values()) > 0 else TEXT
+        gains_head.config(text=head_)
+        gains_lbl.config(text=body_, fg=col_)
+        gains_lbl.pack(fill="x", pady=(px(6), 0)) if body_ else gains_lbl.pack_forget()
     load_gains()
-    load_stats = picture(stp, STATS_PATH, "No stats yet: open your stats menu in Roblox.", 430)
+    load_stats = picture(right, STATS_PATH, "No stats yet: open your stats menu in Roblox.", 440)
 
     # -- Ganks page
-    gp = add_tab("Ganks")
-    setting(gp, "Gank alert", "While on, getting put in combat takes a screenshot and shows a "
+    gp = add_tab("Ganks", "\u2620", "CAUGHT IN COMBAT")
+    left, right = columns(gp)
+    setting(left, "Gank alert", "While on, getting put in combat takes a screenshot and shows a "
             "notification. Turn it off for normal fights. Roblox must be in front.", "gank_alert")
-    c = setting(gp, "Send to Discord", "Posts the screenshot to your server and pings you.",
-                "gank_discord")
+    c = setting(left, "Send to Discord", "Posts the screenshot to your server and pings you.", "gank_discord")
 
     def field(label, key, show=""):
         tk.Label(c, text=label, font=F_S, bg=PANEL, fg=TEXT, justify="left",
-                 wraplength=px(W - 90)).pack(anchor="w", pady=(px(10), px(3)))
+                 wraplength=px(COL - 34)).pack(anchor="w", pady=(px(10), px(3)))
         var = tk.StringVar(value=cfg[key])
         tk.Entry(c, textvariable=var, font=F_S, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat",
                  show=show).pack(fill="x", ipady=px(5))
@@ -1767,7 +2135,328 @@ def run_ui(engine, tray=None):
                                                    "test from Clam Macro: gank alerts will ping you here."),
                          daemon=True).start()
     test_btn.bind("<Button-1>", send_test)
-    load_gank = picture(gp, GANK_PATH, "No ganks yet.", 220)
+    load_gank = picture(right, GANK_PATH, "No ganks yet.", 300)
+
+    # -- More page
+    ap = add_tab("More", "\u2699", "ANTI-AFK \u00b7 HOTKEYS")
+    left, right = columns(ap)
+    key_btns = {}  # capture id -> its key button: "afk", "menu", "toggle"
+
+    def key_row(parent, label, which):
+        row = tk.Frame(parent, bg=PANEL)
+        row.pack(fill="x", pady=(px(12), 0))
+        tk.Label(row, text=label, font=F_B, bg=PANEL, fg=TEXT).pack(side="left")
+        btn = tk.Label(row, text="", font=F_B, bg=BG, fg=ACCENT, cursor="hand2", padx=px(12), pady=px(4))
+        btn.pack(side="right")
+        btn.bind("<Button-1>", lambda e: click_slot(which))
+        key_btns[which] = btn
+    c = setting(left, "Anti-AFK", "Stops the 20-minute idle kick. After 14 minutes with no input in Roblox "
+                "it taps a key. If you're tabbed out, it waits until you stop typing for 3 s, flicks "
+                "Roblox up for a split second, then puts your window back.", "anti_afk")
+    key_row(c, "Key it taps", "afk")
+    c = card(right)
+    tk.Label(c, text="Hotkeys", font=F_H, bg=PANEL, fg=TEXT).pack(anchor="w")
+    tk.Label(c, text="Click a key, then press the new one. They work anywhere, even with Roblox "
+             "in the background.", font=F_S, bg=PANEL, fg=MUTED, justify="left",
+             wraplength=px(COL - 34)).pack(anchor="w", pady=(px(4), 0))
+    key_row(c, "Show / hide menu", "menu")
+    key_row(c, "Auto features on / off", "toggle")
+
+    # -- sidebar: gradient, rising bubbles, logo, nav with a gliding highlight, macro switch, status
+    side.create_image(px(22), px(24), image=images["logo"], anchor="nw", tags="fixed")
+    side.create_text(px(22) + px(64), px(36), text="CLAM", font=(F + " Black", 19), fill=TEXT, anchor="w",
+                     tags="fixed")
+    side.create_text(px(22) + px(66), px(62), text="M A C R O", font=(F + " Semibold", 8), fill=ACCENT,
+                     anchor="w", tags="fixed")
+    NAV0, NAVH = px(112), px(38)
+    order = list(tabs)
+
+    def rrect(x0, y0, x1, y1, r, **kw):
+        pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1,
+               x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
+        return side.create_polygon(pts, smooth=True, **kw)
+    hl = rrect(px(12), 0, SIDE - px(12), NAVH - px(4), px(10), fill=NAVHL, outline="")
+    hlbar = side.create_rectangle(px(12), px(8), px(15), NAVH - px(12), fill=ACCENT, outline="")
+    hl_y, first_show = [0.0], [True]
+    nav = {}
+    for i, name in enumerate(order):
+        y = NAV0 + i * NAVH + (NAVH - px(4)) // 2
+        tg = f"nav{i}"
+        ic = side.create_text(px(32), y, text=tabs[name][1], font=("Segoe UI Symbol", 12), fill=MUTED, tags=tg)
+        tx = side.create_text(px(58), y, text=name, font=F_B, fill=MUTED, anchor="w", tags=tg)
+        hit = side.create_rectangle(px(12), y - NAVH // 2 + px(2), SIDE - px(12), y + NAVH // 2 - px(2),
+                                    fill="", outline="", tags=tg)
+        nav[name] = (ic, tx, hit)
+        side.tag_bind(tg, "<Button-1>", lambda e, n=name: show(n))
+        side.tag_bind(tg, "<Enter>", lambda e, n=name: [side.itemconfig(x, fill=TEXT) for x in nav[n][:2]])
+        side.tag_bind(tg, "<Leave>", lambda e, n=name: [side.itemconfig(x, fill=TEXT if current[0] == n else MUTED)
+                                                        for x in nav[n][:2]])
+        side.config(cursor="")
+        side.tag_bind(tg, "<Enter>", lambda e: side.config(cursor="hand2"), add="+")
+        side.tag_bind(tg, "<Leave>", lambda e: side.config(cursor=""), add="+")
+
+    def show(name):
+        current[0] = name
+        page, _ = tabs[name]
+        page.tkraise()
+        for n, (ic, tx, _) in nav.items():
+            side.itemconfig(ic, fill=ACCENT if n == name else MUTED)
+            side.itemconfig(tx, fill=TEXT if n == name else MUTED)
+        title.config(text=name.upper())
+        subtitle.config(text=SUBS[name])
+        animate("title", 260, lambda t: (title.config(fg=mix(BG, TEXT, t)), subtitle.config(fg=mix(BG, ACCENT, t))))
+        y1, y0 = NAV0 + order.index(name) * NAVH, hl_y[0]
+
+        def step(t):  # the highlight glides to the new item
+            y = y0 + (y1 - y0) * t
+            side.move(hl, 0, y - hl_y[0])
+            side.move(hlbar, 0, y - hl_y[0])
+            hl_y[0] = y
+        if first_show[0]:
+            first_show[0] = False
+            step(1)
+        else:
+            animate("nav", 260, step)
+        if name == "Skills":
+            refresh_skills()
+
+    # bottom of the sidebar: auto features switch, status, version / update
+    side_bottom = []
+
+    def place_bottom(h):
+        side.delete("bottom")
+        y = h - px(118)
+        side.create_line(px(18), y, SIDE - px(18), y, fill=BORDER, tags="bottom")
+        side.create_text(px(20), y + px(22), text="Auto features", font=F_B, fill=TEXT, anchor="w", tags="bottom")
+        side_bottom[:] = [
+            side.create_image(SIDE - px(20), y + px(22), image=images[f"toggle_{TOGGLE_LAST if engine.enabled else 0}"],
+                              anchor="e", tags=("bottom", "mswitch")),
+            side.create_text(px(20), y + px(44), text="", font=(F, 8), fill=MUTED, anchor="w", tags="bottom"),
+            side.create_text(px(20), y + px(66), text="\u25cf", font=F_B, fill=MUTED, anchor="w", tags="bottom"),
+            side.create_text(px(34), y + px(66), text="", font=(F, 8), fill=MUTED, anchor="w", tags="bottom",
+                             width=SIDE - px(46)),
+            side.create_text(px(20), y + px(94), text=f"v{VERSION}", font=(F, 8), fill=MUTED, anchor="w",
+                             tags=("bottom", "upd"), width=SIDE - px(30)),
+        ]
+        side.tag_bind("mswitch", "<Button-1>", lambda e: engine.toggle_enabled())
+        side.tag_bind("mswitch", "<Enter>", lambda e: side.config(cursor="hand2"))
+        side.tag_bind("mswitch", "<Leave>", lambda e: side.config(cursor=""))
+        side.tag_bind("upd", "<Button-1>", upd_click)
+        side.tag_bind("upd", "<Enter>", lambda e: (side.itemconfig(side_bottom[4], fill=TEXT), side.config(
+            cursor="hand2")) if upd_click_ok[0] else None)
+        side.tag_bind("upd", "<Leave>", lambda e: (side.itemconfig(side_bottom[4], fill=upd_col[0]),
+                                                    side.config(cursor="")))
+        side.itemconfig(side_bottom[4], text=upd_text[0], fill=upd_col[0])
+
+    bubbles = []
+
+    def draw_bg(h):
+        side.delete("bg")
+        top_c, bot_c = "#0b3155", "#040b16"
+        for y in range(0, h, 2):
+            side.create_rectangle(0, y, SIDE, y + 2, fill=mix(top_c, bot_c, y / max(1, h)), outline="", tags="bg")
+        side.create_line(SIDE - 1, 0, SIDE - 1, h, fill=BORDER, tags="bg")
+        side.tag_lower("bg")
+        side.delete("bubble")
+        bubbles.clear()
+        for _ in range(14):
+            r = random.uniform(px(2), px(6))
+            b = {"x": random.uniform(px(10), SIDE - px(10)), "y": random.uniform(0, h), "r": r,
+                 "v": random.uniform(0.25, 0.7) * S, "ph": random.uniform(0, 6.3)}
+            b["id"] = side.create_oval(0, 0, 0, 0, outline=mix(BUBBLE, BG, 0.2), width=1, tags="bubble")
+            bubbles.append(b)
+        side.tag_raise("bubble", "bg")
+        place_bottom(h)
+
+    def move_bubbles(h, now):
+        for b in bubbles:
+            b["y"] -= b["v"]
+            if b["y"] < -px(10):
+                b["y"], b["x"] = h + px(10), random.uniform(px(10), SIDE - px(10))
+            x = b["x"] + math.sin(now * 1.3 + b["ph"]) * px(4)
+            side.coords(b["id"], x - b["r"], b["y"] - b["r"], x + b["r"], b["y"] + b["r"])
+
+    def draw_wave(now):
+        wave.delete("all")
+        w_ = wave.winfo_width()
+        pts = []
+        for i in range(0, w_ + 8, 8):
+            pts += [i, px(3) + math.sin(i / px(28) + now * 2.2) * px(2)]
+        if len(pts) >= 4:
+            wave.create_line(*pts, fill=mix(ACCENT, BG, 0.55), width=max(1, px(1.5)), smooth=True)
+
+    # -- overlays: the on/off dot, the stamina bar, cooldown timers over the slots
+    KEY = "#010203"  # colour made see-through
+
+    def overlay(clicks_through=True):
+        win = tk.Toplevel(root, bg=KEY)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.attributes("-transparentcolor", KEY)
+        cv = tk.Canvas(win, bg=KEY, highlightthickness=0)
+        cv.pack(fill="both", expand=True)
+        win.update_idletasks()
+        hwnd = user32.GetParent(win.winfo_id())
+        # layered (+ transparent: clicks go through) + tool window (no taskbar) + never takes focus
+        user32.SetWindowLongW(hwnd, -20, user32.GetWindowLongW(hwnd, -20) | 0x80000 | 0x80 | 0x8000000
+                              | (0x20 if clicks_through else 0))
+        win.withdraw()
+        return win, cv, hwnd
+
+    DOT = px(12)
+    dotwin, dcv, dot_hwnd = overlay()
+    dcv.config(width=DOT, height=DOT)
+    oval = dcv.create_oval(1, 1, DOT - 1, DOT - 1, fill=GREEN, outline="#000000")
+    dot_state = [None]  # (x, y, colour) currently shown, None = hidden
+    stamwin, scv, stam_hwnd = overlay(clicks_through=False)
+    stam_state = [None]
+    cdwin, ccv, cd_hwnd = overlay()
+    cd_state = [None]
+
+    def game_or_us():
+        """The Roblox client rect when Roblox or one of our windows is in front (so things stay placeable)."""
+        rbx = find_roblox()
+        fg = user32.GetForegroundWindow()
+        if rbx and fg in (rbx, mine(), stam_hwnd):
+            return client_rect(rbx)
+        return None
+
+    def update_dot(rect):
+        if not (rect and cfg["dot"]):
+            if dot_state[0]:
+                dotwin.withdraw()
+                dot_state[0] = None
+            return
+        x, y = dot_pos(rect, cfg["dot_x"], cfg["dot_y"], DOT)
+        state = (x, y, GREEN if engine.enabled else RED)
+        if state != dot_state[0]:
+            if not dot_state[0]:
+                dotwin.deiconify()
+                dotwin.attributes("-topmost", True)
+            dotwin.geometry(f"+{x}+{y}")
+            dcv.itemconfig(oval, fill=state[2])
+            dot_state[0] = state
+
+    def draw_stam_bar(cv, x, y, bw, bh, pct):
+        """The vertical bar: frame, fill from the bottom, quarter ticks and the sweat mark at 75%."""
+        cv.create_rectangle(x - 2, y - 2, x + bw + 2, y + bh + 2, fill="#000000", outline="")
+        cv.create_rectangle(x, y, x + bw, y + bh, fill="#14253b", outline="")
+        if pct:
+            fy = y + bh * (1 - pct / 100)
+            low = pct < 20
+            cv.create_rectangle(x, fy, x + bw, y + bh, fill="#d9534f" if low else "#3c8cd7", outline="")
+            cv.create_rectangle(x, fy, x + max(1, bw // 3), y + bh, fill="#e88a87" if low else "#6fb3e6",
+                                outline="")
+        for q in (0.25, 0.5):
+            qy = y + bh * q
+            cv.create_line(x, qy, x + bw, qy, fill="#0a1626")
+        sy = y + bh * 0.25  # 75 % full
+        cv.create_rectangle(x - 3, sy - 1, x + bw + 3, sy + 1, fill="#dff3ff", outline="")
+
+    def update_stam(rect):
+        pct = engine.stamina
+        if not (rect and cfg["stamina_bar"] and pct is not None):
+            if stam_state[0]:
+                stamwin.withdraw()
+                stam_state[0] = None
+            return
+        k_ = cfg["stam_size"] / 100
+        bw, bh = max(6, px(14 * k_)), px(150 * k_)
+        ww, wh = bw + px(12), bh + px(12) + (px(22 * k_) if cfg["stam_num"] else 0)
+        if dragging[0]:
+            x, y = stam_state[0][0], stam_state[0][1]
+        else:
+            x = rect[0] + round((rect[2] - ww) * cfg["stam_x"] / 100)
+            y = rect[1] + round((rect[3] - wh) * cfg["stam_y"] / 100)
+        state = (x, y, ww, wh, pct, cfg["stam_num"], cfg["stam_lock"])
+        if state == stam_state[0]:
+            return
+        if not stam_state[0]:
+            stamwin.deiconify()
+            stamwin.attributes("-topmost", True)
+        if not stam_state[0] or stam_state[0][6] != cfg["stam_lock"]:
+            ex = user32.GetWindowLongW(stam_hwnd, -20)
+            user32.SetWindowLongW(stam_hwnd, -20, (ex | 0x20) if cfg["stam_lock"] else (ex & ~0x20))
+        stamwin.geometry(f"{ww}x{wh}+{x}+{y}")
+        scv.config(cursor="" if cfg["stam_lock"] else "fleur")
+        scv.delete("all")
+        draw_stam_bar(scv, px(6), px(6), bw, bh, pct)
+        if cfg["stam_num"]:
+            ty = px(6) + bh + px(13 * k_)
+            fnt = (F + " Semibold", max(7, round(10 * k_)))
+            scv.create_text(ww // 2 + 1, ty + 1, text=str(pct), font=fnt, fill="#000000")
+            scv.create_text(ww // 2, ty, text=str(pct), font=fnt, fill="#ffffff")
+        stam_state[0] = state
+
+    dragging, grab_off = [False], [0, 0]
+
+    def stam_press(e):
+        if cfg["stam_lock"] or not stam_state[0]:
+            return
+        dragging[0] = True
+        grab_off[:] = [e.x_root - stam_state[0][0], e.y_root - stam_state[0][1]]
+
+    def stam_move(e):
+        if dragging[0] and stam_state[0]:
+            x, y = e.x_root - grab_off[0], e.y_root - grab_off[1]
+            stam_state[0] = (x, y) + stam_state[0][2:]
+            stamwin.geometry(f"+{x}+{y}")
+
+    def stam_release(_):
+        if not dragging[0]:
+            return
+        dragging[0] = False
+        rect = client_rect(find_roblox())
+        if rect and stam_state[0]:
+            x, y, ww, wh = stam_state[0][:4]
+            cfg["stam_x"] = min(100, max(0, round((x - rect[0]) * 100 / max(1, rect[2] - ww))))
+            cfg["stam_y"] = min(100, max(0, round((y - rect[1]) * 100 / max(1, rect[3] - wh))))
+            engine.save()
+        stam_state[0] = None  # redraw at the saved spot
+    scv.bind("<ButtonPress-1>", stam_press)
+    scv.bind("<B1-Motion>", stam_move)
+    scv.bind("<ButtonRelease-1>", stam_release)
+
+    def update_cd(rect, now):
+        timers = []
+        if rect and cfg["cd_timers"]:
+            for d, s in list(engine.slots.items()):
+                left_ = engine.cooldown_left(d, now)
+                if left_ is not None:
+                    timers.append((s["box"], left_))
+        if not timers:
+            if cd_state[0]:
+                cdwin.withdraw()
+                cd_state[0] = None
+            return
+        x0 = min(b[0] for b, _ in timers)
+        y0 = min(b[1] for b, _ in timers)
+        x1 = max(b[2] for b, _ in timers)
+        y1 = max(b[3] for b, _ in timers)
+        geo = (rect[0] + x0, rect[1] + y0, x1 - x0, y1 - y0)
+        if cd_state[0] != geo:
+            if not cd_state[0]:
+                cdwin.deiconify()
+                cdwin.attributes("-topmost", True)
+            cdwin.geometry(f"{geo[2]}x{geo[3]}+{geo[0]}+{geo[1]}")
+            cd_state[0] = geo
+        ccv.delete("all")
+        for b, left_ in timers:
+            cx, cy = (b[0] + b[2]) / 2 - x0, (b[1] + b[3]) / 2 - y0
+            txt = f"{left_:.1f}" if left_ < 10 else f"{left_:.0f}"
+            fnt = (F + " Black", max(9, round((b[3] - b[1]) * 0.32)))
+            for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2), (2, 2)):
+                ccv.create_text(cx + dx, cy + dy, text=txt, font=fnt, fill="#000000")
+            ccv.create_text(cx, cy, text=txt, font=fnt, fill="#ffffff")
+
+    def update_preview():
+        pct = engine.stamina
+        preview.delete("all")
+        draw_stam_bar(preview, px(4), px(2), PW - px(6), PH, pct or 0)
+        if pct is None:
+            pv_txt.config(text="Open Roblox to see your stamina here.", fg=MUTED)
+        else:
+            pv_txt.config(text=f"It sees your bar: {pct}% stamina.", fg=TEXT)
 
     # -- show / hide / quit
     came_from = [None]  # window F5 opened the menu from, to return to on hide
@@ -1810,14 +2499,14 @@ def run_ui(engine, tray=None):
             tray.balloon("Still running in the tray, so your keybinds keep working. "
                          f"{cfg['menu_name']} opens it again. Right-click the tray icon to quit.")
 
-    # -- updates: the label is the button; network work runs on a thread, results come back via upd_q
+    # -- updates: the version line is the button; network work runs on a thread, results come back via upd_q
     upd_q, offer, busy = queue.Queue(), [None], [False]
-
-    upd_col = [MUTED]
+    upd_col, upd_text, upd_click_ok = [MUTED], [f"v{VERSION}"], [False]
 
     def upd_show(text, col=MUTED, clickable=True):
-        upd_col[0] = col
-        upd.config(text=f"v{VERSION}  \u00b7  {text}", fg=col, cursor="hand2" if clickable else "")
+        upd_col[0], upd_text[0], upd_click_ok[0] = col, f"v{VERSION}  \u00b7  {text}", clickable
+        if side_bottom:
+            side.itemconfig(side_bottom[4], text=upd_text[0], fill=col)
 
     def upd_work(fn, *args):
         busy[0] = True
@@ -1845,9 +2534,11 @@ def run_ui(engine, tray=None):
         if kind == "latest_release":
             if val and version_tuple(val[0]) > version_tuple(VERSION):
                 offer[0] = val
-                upd_show(f"Update to v{val[0]} available - click to install", GREEN)
+                upd_show(f"Update to v{val[0]} - click to install", GREEN)
             elif not quiet:
                 upd_show("Up to date")
+            else:
+                upd_show("Check for updates")
         elif kind == "install_update":
             upd_show("Restarting\u2026", GREEN, False)
             restart_updated()
@@ -1855,17 +2546,19 @@ def run_ui(engine, tray=None):
         elif not quiet:
             upd_show(("Update failed" if offer[0] else "Couldn't check for updates")
                      + f" ({why_failed(val)})", RED)
+        else:
+            upd_show("Check for updates")
 
-    upd.bind("<Button-1>", upd_click)
-    upd.bind("<Enter>", lambda e: upd.config(fg=TEXT) if str(upd.cget("cursor")) else None)
-    upd.bind("<Leave>", lambda e: upd.config(fg=upd_col[0]))
     if REPO and FROZEN:
-        upd_show("Check for updates")
+        upd_show("Checking\u2026", MUTED, False)
         upd_work(latest_release)  # quiet check at start
         startup_check = [True]
     else:
         startup_check = [False]
-        upd.config(text=f"v{VERSION}" + ("" if FROZEN else "  \u00b7  updates work in the .exe"))
+        upd_text[0] = f"v{VERSION}" + ("" if FROZEN else "  \u00b7  updates work in the .exe")
+
+    last_skills = [0.0]
+    side_h = [0]
 
     def tick():
         while True:
@@ -1893,7 +2586,7 @@ def run_ui(engine, tray=None):
             refresh_slots()
             if b and d not in key_btns:
                 flash(d)
-        while True:  # F5, tray clicks, second launches
+        while True:  # F5, tray clicks, second launches, screen events
             try:
                 kind, fg = engine.ui_events.get_nowait()
             except queue.Empty:
@@ -1904,6 +2597,10 @@ def run_ui(engine, tray=None):
                 continue
             if kind == "gank":
                 load_gank()
+                continue
+            if kind == "slots":
+                refresh_skills()
+                refresh_slots()
                 continue
             if kind == "webhook":
                 hook_lbl.config(text=fg, fg=RED if "failed" in fg else GREEN)
@@ -1918,36 +2615,60 @@ def run_ui(engine, tray=None):
                 show_menu(fg)
 
         now = time.perf_counter()
+        mono = time.monotonic()
         slow, fast = (math.sin(now * 3) + 1) / 2, (math.sin(now * 8) + 1) / 2
-        if engine.capture in slots:  # the slot waiting for a key pulses
-            s = slots[engine.capture]
-            s["badge"].config(bg=mix(BG, ACCENT, 0.12 + 0.3 * fast), fg=ACCENT)
-            s["name"].config(fg=mix(MUTED, ACCENT, fast))
+        rect = game_or_us()
+        update_dot(rect)
+        update_stam(rect)
+        update_cd(rect, mono)
+        if root.state() == "normal":  # only animate what can be seen
+            h = side.winfo_height()
+            if h != side_h[0] and h > 1:
+                side_h[0] = h
+                draw_bg(h)
+            move_bubbles(h, now)
+            draw_wave(now)
+            if engine.capture in slots:  # the slot waiting for a key pulses
+                s = slots[engine.capture]
+                s["badge"].config(bg=mix(BG, ACCENT, 0.12 + 0.3 * fast), fg=ACCENT)
+                s["name"].config(fg=mix(MUTED, ACCENT, fast))
+            if current[0] == "Skills" and now - last_skills[0] > 0.2:
+                last_skills[0] = now
+                refresh_skills()
+            if current[0] == "On screen":
+                update_preview()
 
-        mark, col, pulse = "\u25cf", MUTED, None
-        if engine.hook_error:
-            text, col = "Input hook failed - try Run as administrator", RED
-        elif not engine.enabled:
-            text, col = f"Auto features OFF (keybinds still on) - {cfg['toggle_name']}", RED
-        elif engine.capture is not None:
-            text, col, pulse = "Listening for a key\u2026", ACCENT, fast
-        elif engine.chat:
-            text, col = "Paused while chatting (Enter / Esc)", AMBER
-        elif not cfg["only_roblox"]:
-            text, col, pulse = "Active everywhere", GREEN, slow
-        elif engine.focused():
-            text, col, pulse = "Active in Roblox", GREEN, slow
-        else:
-            text, mark = "Waiting for Roblox window", "\u25cb"
-        update_dot()
-        status.config(text=text, fg=col)
-        dot.config(text=mark, fg=col if pulse is None else mix(mix(col, BG, 0.65), col, pulse))
+            mark, col, pulse = "\u25cf", MUTED, None
+            if engine.hook_error:
+                text, col = "Input hook failed - try Run as administrator", RED
+            elif not engine.enabled:
+                text, col = "Auto features off (keybinds still on)", RED
+            elif engine.capture is not None:
+                text, col, pulse = "Listening for a key\u2026", ACCENT, fast
+            elif engine.chat:
+                text, col = "Paused while chatting (Enter / Esc)", AMBER
+            elif not cfg["only_roblox"]:
+                text, col, pulse = "Active everywhere", GREEN, slow
+            elif engine.focused():
+                text, col, pulse = "Active in Roblox", GREEN, slow
+            else:
+                text, mark = "Waiting for Roblox", "\u25cb"
+            if side_bottom:
+                sw_img = images[f"toggle_{TOGGLE_LAST if engine.enabled else 0}"]
+                if side.itemcget(side_bottom[0], "image") != str(sw_img):
+                    side.itemconfig(side_bottom[0], image=sw_img)
+                side.itemconfig(side_bottom[1], text=f"{cfg['toggle_name']} turns them on / off")
+                side.itemconfig(side_bottom[2], text=mark,
+                                fill=col if pulse is None else mix(mix(col, BG, 0.65), col, pulse))
+                side.itemconfig(side_bottom[3], text=text, fill=col)
         root.after(40, tick)
 
-    show("Settings")
+    show("Combat")
     refresh_slots()
-    tick()
+    refresh_skills()
     root.update_idletasks()
+    draw_bg(max(side.winfo_reqheight(), root.winfo_reqheight()))
+    tick()
     try:  # dark title bar on Windows 10/11
         ctypes.windll.dwmapi.DwmSetWindowAttribute(mine(), 20, ctypes.byref(ctypes.c_int(1)), 4)
     except (AttributeError, OSError):
@@ -2214,6 +2935,81 @@ def selftest():
     assert stat_gains({"Fat": 0, "Stamina": 3000.5}, {"Fat": 0, "Stamina": 3022.36, "New": 1}) == {"Stamina": 21.86}
     assert stat_gains({"Stamina": 302414.11, "Total Power": 280.69}, {"Stamina": 3025.14, "Total Power": 280.42}) == {"Total Power": -0.27}
 
+    # hotbar: slots found by their fill, at any screen size; ready / equipped / cooldown by colour
+    for W_, H_ in ((1920, 1080), (1280, 720)):
+        k = W_ / 1920
+        scr = Image.new("RGB", (W_, H_), (186, 148, 120))
+        d = ImageDraw.Draw(scr)
+        fills = ["equipped", "ready", "ready", "ready", "cooldown", "ready", "ready", "ready"]
+        for i, f in enumerate(fills):
+            x = round((620 + i * 69) * k)
+            d.rectangle((x, round(985 * k), x + round(56 * k), round(1036 * k)), fill=SLOT_FILLS[f])
+            d.text((x + 4, round(990 * k)), str(i + 1), fill=(255, 255, 255))
+        boxes = find_hotbar(scr)
+        assert len(boxes) == 8 and slot_states(scr, boxes) == fills, (W_, boxes)
+        assert read_stamina(scr.crop(hud_box(W_, H_))) is None
+        d.rectangle((round(40 * k), round(220 * k), round(500 * k), round(236 * k)), fill=(60, 140, 245))
+        d.rectangle((round(500 * k), round(220 * k), round(615 * k), round(236 * k)), fill=(66, 66, 66))
+        assert abs(read_stamina(scr.crop(hud_box(W_, H_))) - 80) <= 1, read_stamina(scr.crop(hud_box(W_, H_)))
+    assert find_hotbar(Image.new("RGB", (1920, 1080), (36, 36, 36))) == []  # a grey wall isn't a hotbar
+    assert number_slots([None, "2", None, "4"]) == ["1", "2", "3", "4"]
+    assert number_slots([None] * 10) == DIGITS and number_slots([None, None]) == ["1", "2"]
+    assert number_slots(["3", None]) == ["3", "4"]
+    assert parse_slot(["5", "Question", "Mark Kick"]) == ("5", "Question Mark Kick")
+    assert parse_slot(["Pancakes x8"]) == (None, "Pancakes") and parse_slot([]) == (None, "")
+
+    # skills: slot keys, disabled slots, skip on cooldown, back to your style
+    out.clear()
+    kept_binds = e.cfg["binds"]
+    e.cfg.update(binds={}, style_slot="1", use_delay=30, return_delay=20, style_return=False, skip_cd=False,
+                 auto_use=False, slots_off=["3"], cd_timers=True, cooldowns={})
+    e.rebuild()
+    e.update_slots([(0, 0, 9, 9)] * 3, ["ready"] * 3, [("1", "Taekwondo"), ("2", "Icebreaker"), ("3", "Kick")], 0.0)
+    assert e.on_key(0x33, 4, 0, True) and e.on_key(0x33, 4, 0, False) and out == []  # 3 is off: swallowed
+    assert not e.on_key(0x32, 3, 0, True) and not e.on_key(0x32, 3, 0, False)  # 2 passes
+    e.update_states(["ready", "cooldown", "ready"], 1.0)
+    assert not e.on_key(0x32, 3, 0, True) and not e.on_key(0x32, 3, 0, False)  # skip off: still passes
+    e.cfg["skip_cd"] = True
+    assert e.on_key(0x32, 3, 0, True) and e.on_key(0x32, 3, 0, False)  # on cooldown: blocked
+    assert abs(e.cooldown_left("2", 1.0) or 0) == 0 and "Icebreaker" not in e.cfg["cooldowns"]
+    e.update_states(["ready", "ready", "ready"], 13.5)  # cooled down after 12.5 s: learned, once
+    assert e.cfg["cooldowns"] == {"Icebreaker": 12.5}, e.cfg["cooldowns"]
+    e.update_states(["ready", "cooldown", "ready"], 20.0)
+    assert e.cooldown_left("2", 24.0) == 8.5
+    e.update_states(["ready", "ready", "ready"], 40.0)
+    assert e.cfg["cooldowns"] == {"Icebreaker": 12.5} and e.cooldown_left("2") is None
+    # auto use: switch, click, then back to the style slot (1)
+    e.cfg.update(style_return=True, auto_use=True, slots_off=[])
+    assert not e.on_key(0x32, 3, 0, True)
+    e.on_key(0x32, 3, 0, False)
+    time.sleep(0.15)
+    assert out == [("M", "d"), ("M", "u"), (0x31, "d"), (0x31, "u")], out
+    # auto use off: back to the style after you click
+    out.clear()
+    e.cfg["auto_use"] = False
+    e.on_key(0x32, 3, 0, True); e.on_key(0x32, 3, 0, False)
+    time.sleep(0.1)
+    assert out == [], out
+    e.on_mouse(WM_LBUTTONDOWN, 0); e.on_mouse(WM_LBUTTONUP, 0)
+    time.sleep(0.1)
+    assert out == [(0x31, "d"), (0x31, "u")], out
+    # pressing the style key, or another slot, cancels the trip back
+    out.clear()
+    e.on_key(0x32, 3, 0, True); e.on_key(0x32, 3, 0, False); e.on_key(0x31, 2, 0, True); e.on_key(0x31, 2, 0, False)
+    e.on_mouse(WM_LBUTTONDOWN, 0); e.on_mouse(WM_LBUTTONUP, 0)
+    time.sleep(0.1)
+    assert out == [], out
+    # a bound key (L -> 2) goes through the same rules
+    e.set_bind("2", {"src": "k76", "name": "L"})
+    e.cfg["auto_use"] = True
+    e.on_key(0x4C, 0x26, 0, True); e.on_key(0x4C, 0x26, 0, False)
+    time.sleep(0.15)
+    assert out == [(0x32, "d"), (0x32, "u"), ("M", "d"), ("M", "u"), (0x31, "d"), (0x31, "u")], out
+    e.cfg.update(style_return=False, skip_cd=False, binds=kept_binds)
+    e.rebuild()
+    e.save()
+    out.clear()
+
     # gank: the combat marker (muted red band right above the black health bar) at any screen size
     for W_, H_ in ((1920, 1080), (1280, 720)):
         k = W_ / 1920
@@ -2329,6 +3125,7 @@ def main():
     threading.Thread(target=engine.clicker_loop, daemon=True).start()
     threading.Thread(target=engine.afk_loop, daemon=True).start()
     threading.Thread(target=screen_loop, args=(engine, tray), daemon=True).start()
+    threading.Thread(target=hotbar_loop, args=(engine,), daemon=True).start()
     started.wait(2)
     try:
         run_ui(engine, tray)
