@@ -18,6 +18,7 @@ import ctypes.wintypes as w
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -152,6 +153,7 @@ kernel32.CloseHandle.argtypes = [w.HANDLE]
 APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "ClamMacro")
 CFG_PATH = os.path.join(APP_DIR, "settings.json")
 STATS_PATH = os.path.join(APP_DIR, "stats.png")  # the latest stat check; each new one replaces it
+STATS_JSON = os.path.join(APP_DIR, "stats.json")  # numbers read off it, and the gains since the one before
 GANK_PATH = os.path.join(APP_DIR, "gank.png")    # the latest gank screenshot; each new one replaces it
 GANK_COOLDOWN = 60  # s between gank alerts, so combat flickering on and off can't spam Discord
 
@@ -332,6 +334,161 @@ def find_stats_panel(img, f=4):
     return max(0, left - m), max(0, top - m), min(W_, right + 1 + m), min(H_, bottom + 1 + m)
 
 
+# ---- stat gains: read the numbers off the panel ----------------------------------
+# The game's font is tiny and outlined, so Windows OCR misreads it. Each number is matched instead
+# against digit shapes cut from a real panel (assets/stat_font.png), with the panel scaled to its width.
+STAT_REF_W, DIGIT_H, STAT_MAX_COST = 459, 14, 0.27
+STAT_ROWS = [("Durability", "StrikingPower"), ("UpperBodyMuscle", "StrikingSpeed"),
+             ("LowerBodyMuscle", "Stamina"), ("RunningSpeed", "BoneCondition"), ("Fat", None)]
+# numbers in stat_font.png: (top, bottom, left, right), their text, and the cut between each character
+_FONT_SRC = [((86, 104, 136, 196), "2850.19", [137, 147, 156, 166, 177, 180, 185, 196]),
+             ((110, 128, 358, 410), "486.12", [360, 370, 380, 390, 393, 399, 410]),
+             ((133, 149, 329, 392), "3022.36", [330, 339, 350, 360, 369, 372, 381, 392]),
+             ((156, 174, 173, 204), "974", [174, 183, 193, 203]),
+             ((86, 104, 352, 410), "1059.38", [352, 358, 369, 378, 387, 390, 399, 410]),
+             ((110, 128, 168, 213), "120.80", [168, 174, 182, 191, 194, 202, 213]),
+             ((133, 149, 169, 209), "120.01", [169, 175, 183, 192, 194, 203, 209])]
+_digits = []
+
+
+def _ink(g):  # outline or fill: anything well away from the panel grey
+    return g.point(lambda v: 255 if abs(v - STAT_FILL) > 30 else 0)
+
+
+def _text_rows(g):
+    """(top, bottom) of each line of text, skipping the panel's border and top tab."""
+    W_, H_ = g.size
+    m = _ink(g).crop((int(W_ * .07), 0, int(W_ * .93), H_))
+    d, w = m.tobytes(), m.width
+    rows, y = [], int(H_ * .07)
+    while y < int(H_ * .95):
+        if any(d[y * w:(y + 1) * w]):
+            y0 = y
+            while y < H_ and any(d[y * w:(y + 1) * w]):
+                y += 1
+            if y - y0 >= 8:  # not the thin underline below a title
+                rows.append((y0, y))
+        y += 1
+    return rows
+
+
+def _word_runs(g, y0, y1, x0, x1):
+    """(left, right) of each word in a line; 2+ empty columns split words (digits touch each other)."""
+    m = _ink(g).crop((x0, y0, x1, y1))
+    w, h, d = m.width, m.height, m.tobytes()
+    cols = [any(d[y * w + x] for y in range(h)) for x in range(w)]
+    out, x = [], 0
+    while x < w:
+        if cols[x]:
+            a = x
+            while x < w and cols[x]:
+                x += 1
+            if out and a - out[-1][1] < 2:
+                out[-1][1] = x
+            else:
+                out.append([a, x])
+        else:
+            x += 1
+    return [(x0 + a, x0 + b) for a, b in out]
+
+
+def _number_img(g, x0, x1, y0, y1):
+    """The number cropped to its ink rows and scaled to DIGIT_H tall; and that scale."""
+    from PIL import Image
+    m = _ink(g).crop((x0, y0, x1, y1))
+    w, d = m.width, m.tobytes()
+    rows = [y for y in range(m.height) if any(d[y * w:(y + 1) * w])]
+    c = g.crop((x0, y0 + rows[0], x1, y0 + rows[-1] + 1))
+    k = DIGIT_H / c.height
+    return c.resize((max(1, round(c.width * k)), DIGIT_H), Image.LANCZOS), k
+
+
+def _digit_shapes():
+    if not _digits:
+        from PIL import Image
+        g = Image.open(resource("assets/stat_font.png")).convert("L")
+        for (y0, y1, x0, x1), text, cuts in _FONT_SRC:
+            img, k = _number_img(g, x0, x1, y0, y1)
+            for ch, a, b in zip(text, cuts, cuts[1:]):
+                _digits.append((ch, img.crop((round((a - x0) * k), 0, round((b - x0) * k), DIGIT_H))))
+    return _digits
+
+
+def _read_number(img):
+    """Best split of a number image into digit shapes: (text, mismatch per column). One dot, never first or last."""
+    from PIL import Image
+    W_, inf = img.width, float("inf")
+    best = [[(inf, "")] * (W_ + 1) for _ in (0, 1)]  # [dot used yet][columns covered]
+    best[0][0] = (0.0, "")
+    for b in range(1, W_ + 1):
+        for st in (0, 1):
+            for ch, t in _digit_shapes():
+                if ch == "." and (st or b == W_):
+                    continue
+                src, wt = 0 if ch == "." else st, t.width
+                for ws in range(max(1, round(wt * .8)), round(wt * 1.25) + 1):
+                    a = b - ws
+                    if a < 0 or best[src][a][0] == inf or (ch == "." and a == 0):
+                        continue
+                    seg = img.crop((a, 0, b, DIGIT_H)).resize((wt, DIGIT_H), Image.BILINEAR).tobytes()
+                    diff = sum(abs(p - q) for p, q in zip(seg, t.tobytes())) / 255 / DIGIT_H * ws / wt
+                    cost = best[src][a][0] + diff + 0.6  # a little per character, so digits aren't split
+                    if cost < best[st][b][0]:
+                        best[st][b] = (cost, best[src][a][1] + ch)
+    cost, text = min(best[0][W_], best[1][W_])
+    return text, cost / max(1, W_)
+
+
+def read_stats(panel):
+    """{stat: value} for the stats it can read with confidence off a cropped stats panel."""
+    from PIL import Image
+    g = panel.convert("L")
+    g = g.resize((STAT_REF_W, round(g.height * STAT_REF_W / g.width)), Image.LANCZOS)
+    W_, H_ = g.size
+    rows = _text_rows(g)
+    if len(rows) < 6:
+        return {}
+    lines = []  # (names, row, halves): My stats rows run until the big gap before Clan proficiencies
+    for i, (prev, cur) in enumerate(zip(rows, rows[1:6])):
+        if cur[0] - prev[1] > 3 * (cur[1] - cur[0]):
+            break
+        lines.append((STAT_ROWS[i], cur, ((int(W_ * .05), W_ // 2), (W_ // 2, int(W_ * .95)))))
+    if rows[-1][0] > H_ * .8:  # the last line is "My Total Power" (it crosses the middle)
+        lines.append((("Total Power",), rows[-1], ((int(W_ * .05), int(W_ * .95)),)))
+    out = {}
+    for names, (y0, y1), halves in lines:
+        for name, (x0, x1) in zip(names, halves):
+            words = _word_runs(g, y0, y1, x0, x1) if name else []
+            if len(words) < 2:  # need a name and then the number
+                continue
+            text, cost = _read_number(_number_img(g, words[-1][0], words[-1][1], y0, y1)[0])
+            if cost <= STAT_MAX_COST and re.fullmatch(r"\d+(\.\d+)?", text):
+                out[name] = float(text)
+    return out
+
+
+def stat_gains(prev, vals):
+    """What changed since the last check, rounded to the panel's 2 decimals; unchanged stats left out."""
+    return {k: round(v - prev[k], 2) for k, v in vals.items() if k in prev and round(v - prev[k], 2)}
+
+
+def record_stats(panel):
+    """Read a new stat check, work out the gains since the last good read, and save both."""
+    try:
+        with open(STATS_JSON, encoding="utf-8") as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        old = {}
+    vals, base = read_stats(panel), old.get("values", {})
+    new = {"time": time.time(), "values": {**base, **vals}, "read": bool(vals),
+           "gains": stat_gains(base, vals) if base and vals else None,
+           "since": old.get("time") if base and vals else None}
+    os.makedirs(APP_DIR, exist_ok=True)
+    with open(STATS_JSON + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(new, f)
+    os.replace(STATS_JSON + ".tmp", STATS_JSON)
+
+
 def in_combat(img):
     """True if the HUD shows the combat marker: a wide band of muted red right above the black health bar."""
     from PIL import Image, ImageChops
@@ -404,11 +561,17 @@ def screen_loop(engine, tray=None):
                 box = find_stats_panel(img)
                 if box:
                     save_png(img.crop(box), STATS_PATH)
+                    try:
+                        record_stats(img.crop(box))
+                    except Exception:
+                        log(traceback.format_exc())
                     engine.ui_events.put(("stats", None))
             stats_open = bool(box)
             state = macro_state(img) if c["gank_alert"] else None
+            if state == "start":
+                engine.gank_hold = False  # "Stop watching" lasts until this macro is stopped in game
             if state:  # STOP showing = your training macro runs; the panel may close, so keep the last
-                engine.macro_running = state == "stop"
+                engine.macro_running = state == "stop" and not engine.gank_hold
             now_fighting = c["gank_alert"] and engine.macro_running and in_combat(img)
             if now_fighting and not fighting and time.monotonic() - last_gank >= GANK_COOLDOWN:
                 last_gank = time.monotonic()
@@ -533,6 +696,7 @@ class Engine:
         self.last_cb = kernel32.GetTickCount()
         self.hook_error = None
         self.macro_running = False  # the game's training macro, seen by its STOP button (gank alert)
+        self.gank_hold = False      # "Stop watching" pressed: ignore STOP until START shows again
         self.rebuild()
 
     # -- settings
@@ -922,7 +1086,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "1.6.0"          # bump for every release; the tag is "v" + VERSION
+VERSION = "1.7.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -1434,14 +1598,51 @@ def run_ui(engine, tray=None):
             when.config(text="Taken " + time.strftime("%b %#d, %#I:%M %p", time.localtime(os.path.getmtime(path))))
         load()
         return load
-    load_stats = picture(stp, STATS_PATH, "No stats yet: open your stats menu in Roblox.", 520)
+    gains_head = tk.Label(stp, text="", font=F_B, bg=BG, fg=TEXT, anchor="w")
+    gains_head.pack(fill="x")
+    gains_lbl = tk.Label(stp, text="", font=F_S, bg=BG, fg=GREEN, justify="left", anchor="w",
+                         wraplength=px(W - 40))
+    gains_lbl.pack(fill="x", pady=(px(2), px(8)))
+
+    def load_gains():
+        try:
+            with open(STATS_JSON, encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            d = None
+        body, col = "", GREEN
+        if not d:
+            head = ""
+        elif not d.get("read"):
+            head = "Couldn't read the numbers on this one, so no gains."
+        elif d.get("gains") is None:
+            head = "First check saved: gains show from your next one."
+        else:
+            head = "Gains since " + time.strftime("%b %#d, %#I:%M %p", time.localtime(d["since"]))
+            g = d["gains"]
+            body = "   \u00b7   ".join(f"{k} {v:+,.2f}".rstrip("0").rstrip(".") for k, v in g.items()) \
+                or "No change since last check."
+            col = GREEN if g and min(g.values()) > 0 else TEXT
+        gains_head.config(text=head)
+        gains_lbl.config(text=body, fg=col)
+        gains_lbl.pack(fill="x", pady=(px(2), px(8))) if body else gains_lbl.pack_forget()
+    load_gains()
+    load_stats = picture(stp, STATS_PATH, "No stats yet: open your stats menu in Roblox.", 430)
 
     # -- Ganks page
     gp = add_tab("Ganks")
     setting(gp, "Gank alert", "While your training macro runs (STOP showing), getting put in combat "
             "takes a screenshot and shows a notification. Roblox must be in front.", "gank_alert")
-    gank_state = tk.Label(gp, text="", font=F_S, bg=BG, fg=MUTED)
-    gank_state.pack(anchor="w", pady=(0, px(8)))
+    grow = tk.Frame(gp, bg=BG)
+    grow.pack(fill="x", pady=(0, px(8)))
+    gank_state = tk.Label(grow, text="", font=F_S, bg=BG, fg=MUTED)
+    gank_state.pack(side="left")
+    stop_btn = tk.Label(grow, text="Stop watching", font=F_B, bg=PANEL, fg=ACCENT, cursor="hand2",
+                        padx=px(10), pady=px(2))
+
+    def stop_watching(_):
+        engine.gank_hold, engine.macro_running = True, False
+    stop_btn.bind("<Button-1>", stop_watching)
     c = setting(gp, "Send to Discord", "Posts the screenshot to your server and pings you.",
                 "gank_discord")
 
@@ -1605,6 +1806,7 @@ def run_ui(engine, tray=None):
                 break
             if kind == "stats":
                 load_stats()
+                load_gains()
                 continue
             if kind == "gank":
                 load_gank()
@@ -1644,9 +1846,13 @@ def run_ui(engine, tray=None):
         else:
             text, mark = "Waiting for Roblox window", "\u25cb"
         update_dot()
+        watching = engine.macro_running and cfg["gank_alert"]
         gank_state.config(text="\u25cf Watching for ganks: your training macro is running" if engine.macro_running
+                          else "\u25cb Stopped until you stop and restart your training macro" if engine.gank_hold
                           else "\u25cb Waiting: press START on a training macro in game",
-                          fg=GREEN if engine.macro_running and cfg["gank_alert"] else MUTED)
+                          fg=GREEN if watching else MUTED)
+        if watching != bool(stop_btn.winfo_ismapped()):
+            stop_btn.pack(side="right") if watching else stop_btn.pack_forget()
         status.config(text=text, fg=col)
         dot.config(text=mark, fg=col if pulse is None else mix(mix(col, BG, 0.65), col, pulse))
         root.after(40, tick)
@@ -1902,6 +2108,18 @@ def selftest():
     scr = Image.new("RGB", (1280, 720), (40, 60, 110))
     ImageDraw.Draw(scr).rectangle((400, 100, 800, 600), fill=(184, 184, 184))
     assert find_stats_panel(scr) is None
+
+    # stat gains: reads the numbers off a real panel, at its size and bigger; gains skip unchanged stats
+    ref = Image.open(resource("assets/stat_font.png"))
+    want = {"Durability": 2850.19, "StrikingPower": 1059.38, "StrikingSpeed": 486.12, "Stamina": 3022.36,
+            "UpperBodyMuscle": 120.80, "LowerBodyMuscle": 120.01,
+            "RunningSpeed": 974, "BoneCondition": 0, "Fat": 0, "Total Power": 273.12}
+    for k in (1, 1.5):
+        got = read_stats(ref.resize((round(ref.width * k), round(ref.height * k)), Image.LANCZOS))
+        assert all(got.get(n, v) == v for n, v in want.items()), got  # never a wrong number
+        assert len(set(got) & set(want)) >= 9, got
+    assert read_stats(Image.new("RGB", (459, 560), (184, 184, 184))) == {}
+    assert stat_gains({"Fat": 0, "Stamina": 3000.5}, {"Fat": 0, "Stamina": 3022.36, "New": 1}) == {"Stamina": 21.86}
 
     # gank: the combat marker (muted red band right above the black health bar) at any screen size
     for W_, H_ in ((1920, 1080), (1280, 720)):
