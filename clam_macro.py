@@ -787,7 +787,8 @@ def hud_box(W_, H_):
 
 
 def read_stamina(hud):
-    """Stamina % from the blue bar in a crop of the top-left HUD (see hud_box); None if no bar."""
+    """Stamina % from the blue bar in a crop of the top-left HUD (see hud_box); None if no bar.
+    Very low stamina makes the game flash the fill red: that counts as fill too."""
     from PIL import Image
     hud = hud.convert("RGB")
     w_, h_ = hud.size
@@ -795,6 +796,9 @@ def read_stamina(hud):
     blue = rows(_rgb_mask(hud, (20, 80, 225), (100, 200, 255)))
     grey = rows(_rgb_mask(hud, (58, 58, 58), (76, 76, 76)))  # the empty part of the bar
     best = max(range(h_), key=lambda y: blue[y] + grey[y] if blue[y] >= 1 or grey[y] > w_ * .3 else 0)
+    if blue[best] < 1:  # no blue: the fill may be flashing red (only looked for on the bar's own rows)
+        red = rows(_rgb_mask(hud, (150, 20, 20), (255, 110, 110)))
+        blue = [r if g > w_ * .3 else 0 for r, g in zip(red, grey)]
     tot = blue[best] + grey[best]
     if tot < w_ * .2:
         return None
@@ -806,7 +810,7 @@ def read_stamina(hud):
 def hotbar_loop(engine):
     """While Roblox is in front: find the slots, read their names, watch cooldowns and stamina."""
     from PIL import ImageGrab
-    boxes, find_at, stam_at, fight_at = [], 0.0, 0.0, 0.0
+    boxes, find_at, stam_at, fight_at, stam_seen = [], 0.0, 0.0, 0.0, 0.0
     while True:
         c = engine.cfg
         busy = (c["style_return"] or c["skip_cd"] or c["slots_off"] or c["stamina_bar"])
@@ -846,7 +850,11 @@ def hotbar_loop(engine):
             if c["stamina_bar"] and now - stam_at > 0.2:
                 stam_at = now
                 hb = hud_box(Wc, Hc)
-                engine.stamina = read_stamina(ImageGrab.grab((L + hb[0], T + hb[1], L + hb[2], T + hb[3])))
+                st_ = read_stamina(ImageGrab.grab((L + hb[0], T + hb[1], L + hb[2], T + hb[3])))
+                if st_ is not None:
+                    engine.stamina, stam_seen = st_, now
+                elif now - stam_seen > 2:  # a flash or a frame it couldn't read: keep the last value briefly
+                    engine.stamina = None
             if c["stamina_bar"] and c["stam_combat"] and now - fight_at > 0.5:
                 fight_at = now
                 cb = combat_box(Wc, Hc)
@@ -1546,7 +1554,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "2.3.2"          # bump for every release; the tag is "v" + VERSION
+VERSION = "2.3.3"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -3271,6 +3279,11 @@ def selftest():
         d.rectangle((round(40 * k), round(220 * k), round(500 * k), round(236 * k)), fill=(60, 140, 245))
         d.rectangle((round(500 * k), round(220 * k), round(615 * k), round(236 * k)), fill=(66, 66, 66))
         assert abs(read_stamina(scr.crop(hud_box(W_, H_))) - 80) <= 1, read_stamina(scr.crop(hud_box(W_, H_)))
+        # very low: the game flashes the fill red (a red health bar above must not count)
+        d.rectangle((round(40 * k), round(180 * k), round(600 * k), round(196 * k)), fill=(220, 40, 40))
+        d.rectangle((round(40 * k), round(220 * k), round(80 * k), round(236 * k)), fill=(215, 50, 50))
+        d.rectangle((round(80 * k), round(220 * k), round(615 * k), round(236 * k)), fill=(66, 66, 66))
+        assert abs(read_stamina(scr.crop(hud_box(W_, H_))) - 7) <= 1, read_stamina(scr.crop(hud_box(W_, H_)))
     assert find_hotbar(Image.new("RGB", (1920, 1080), (36, 36, 36))) == []  # a grey wall isn't a hotbar
     # numbers: empty slots are hidden, so they skip, but always go up left to right
     near = lambda d: {x: (0.0 if x == d else 0.3) for x in DIGITS}  # noqa: E731
