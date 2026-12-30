@@ -540,13 +540,24 @@ def in_combat(img):
     W_, H_ = img.size
     hud = img.convert("RGB").crop((0, 0, int(W_ * 0.7), int(H_ * 0.45))).reduce(2)
 
-    def rows(lo, hi):  # fraction of each row whose pixels have every channel in its (lo, hi) range
+    def mask(lo, hi):  # pixels with every channel in its (lo, hi) range
         ch = [c.point(lambda v, a=a, b=b: 255 if a <= v <= b else 0)
               for c, a, b in zip(hud.split(), lo, hi)]
-        m = ImageChops.multiply(ImageChops.multiply(ch[0], ch[1]), ch[2])
+        return ImageChops.multiply(ImageChops.multiply(ch[0], ch[1]), ch[2])
+
+    def rows(m):  # fraction of each row that is set
         return [v / 255 for v in m.resize((1, hud.height), Image.BOX).tobytes()]
-    red = rows((132, 42, 42), (172, 78, 78))
-    dark = rows((0, 0, 0), (30, 30, 30))
+    rm = mask((132, 42, 42), (172, 78, 78))
+    red, dark, rd, w = rows(rm), rows(mask((0, 0, 0), (30, 30, 30))), rm.tobytes(), hud.width
+
+    def solid(y):  # longest stretch of red on row y, small breaks (name letters) allowed
+        best, start, last = 0, None, None
+        for x in range(w):
+            if rd[y * w + x]:
+                if last is None or x - last > max(2, w // 80):
+                    start = x
+                best, last = max(best, x - start + 1), x
+        return best
     h, band, gap = hud.height, max(2, round(H_ * 0.006)), max(3, round(H_ * 0.02))
     y = 0
     while y < h:
@@ -556,7 +567,9 @@ def in_combat(img):
         top = y
         while y < h and red[y] >= 0.15:
             y += 1
-        if y - top >= band and any(d >= 0.25 for d in dark[y:y + gap]):
+        # the tag is one solid brush stroke; striped red scenery (awnings) only has short pieces
+        if y - top >= band and any(d >= 0.25 for d in dark[y:y + gap]) and \
+                max(solid(r) for r in range(top, y)) >= w * 0.15:
             return True
     return False
 
@@ -1124,7 +1137,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "1.8.1"          # bump for every release; the tag is "v" + VERSION
+VERSION = "1.8.2"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -2159,6 +2172,10 @@ def selftest():
         assert in_combat(scr), W_
     scr = Image.new("RGB", (1920, 1080), (24, 34, 70))
     ImageDraw.Draw(scr).rectangle((0, 100, 1300, 300), fill=(150, 62, 60))  # red wall, no bar
+    assert not in_combat(scr)
+    for x in range(0, 900, 60):  # red-and-white awning stripes behind the name, above the bar
+        ImageDraw.Draw(scr).rectangle((x, 0, x + 30, 60), fill=(152, 64, 62))
+    ImageDraw.Draw(scr).rectangle((0, 70, 800, 110), fill=(10, 10, 10))
     assert not in_combat(scr)
     # Discord: only real webhook links and IDs; the upload carries the ping and the picture
     for bad_url, bad_id in (("https://evil.example/api/webhooks/1/x", ""),
