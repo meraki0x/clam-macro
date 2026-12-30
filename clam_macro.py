@@ -1538,7 +1538,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "2.3.0"          # bump for every release; the tag is "v" + VERSION
+VERSION = "2.3.1"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -1804,7 +1804,7 @@ def run_ui(engine, tray=None):
 
     root.title("Clam Macro")
     root.configure(bg=BG)
-    root.resizable(False, False)
+    root.resizable(True, True)
     root.attributes("-alpha", 0.0)  # fades in once built
     try:
         root.iconbitmap(default=resource("assets/clam.ico"))
@@ -1965,18 +1965,19 @@ def run_ui(engine, tray=None):
         cw, ch, pad = px(COL - 34), px(24), px(10)
         cv = tk.Canvas(parent, width=cw, height=ch, bg=PANEL, highlightthickness=0, cursor="hand2")
         cv.pack(fill="x", pady=(px(2), 0))
-        xof = lambda v: pad + (v - lo) / (hi - lo) * (cw - 2 * pad)  # noqa: E731
+        span = lambda: max(1, cv.winfo_width() if cv.winfo_width() > 1 else cw) - 2 * pad  # noqa: E731
+        xof = lambda v: pad + (v - lo) / (hi - lo) * span()  # noqa: E731
         shown = [float(cfg[key])]  # drawn position, glides toward the real value
 
         def draw():
             cv.delete("all")
             y, t, x = ch / 2, max(2, px(4)), xof(shown[0])
-            cv.create_line(pad, y, cw - pad, y, fill=TRACK, width=t, capstyle="round")
+            cv.create_line(pad, y, pad + span(), y, fill=TRACK, width=t, capstyle="round")
             cv.create_line(pad, y, x, y, fill=ACCENT, width=t, capstyle="round")
             cv.create_image(x, y, image=images["knob"])
 
         def drag(e, glide=False):
-            v = round(lo + min(1, max(0, (e.x - pad) / (cw - 2 * pad))) * (hi - lo))
+            v = round(lo + min(1, max(0, (e.x - pad) / span())) * (hi - lo))
             cfg[key] = v
             val.config(text=f"{v} {unit}")
             if on_change:
@@ -2000,6 +2001,7 @@ def run_ui(engine, tray=None):
             val.config(text=f"{cfg[key]} {unit}")
             draw()
         slider_sync[key] = sync
+        cv.bind("<Configure>", lambda e: draw())  # the window was resized: stretch the track
         draw()
 
     def dropdown(parent, title_):
@@ -2981,6 +2983,8 @@ def run_ui(engine, tray=None):
         ctypes.windll.dwmapi.DwmSetWindowAttribute(mine(), 20, ctypes.byref(ctypes.c_int(1)), 4)
     except (AttributeError, OSError):
         pass
+    root.update_idletasks()
+    root.minsize(root.winfo_reqwidth(), root.winfo_reqheight())  # bigger is fine, smaller would cut cards off
     root.after(30, lambda: fade(1.0))
     root.protocol("WM_DELETE_WINDOW", on_close)
     root.mainloop()
