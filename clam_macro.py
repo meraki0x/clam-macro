@@ -15,6 +15,7 @@ Stdlib only: tkinter + ctypes.   Self-test: python clam_macro.py --selftest
 """
 import ctypes
 import ctypes.wintypes as w
+import difflib
 import json
 import os
 import queue
@@ -632,11 +633,57 @@ def find_hotbar(img):
 
 
 def slot_states(img, boxes):
-    """'ready', 'equipped' or 'cooldown' for each slot box, by its fill colour."""
+    """(state, red) for each slot box: state 'ready', 'equipped' or 'cooldown' by its fill colour; red is
+    how much of the slot the red cooldown fill still covers (0-1). It drains from the bottom up."""
+    from PIL import Image
     out = []
     for b in boxes:
-        counts = {k: m.histogram()[255] for k, m in _fill_masks(img.convert("RGB").crop(b)).items()}
-        out.append(max(counts, key=counts.get))
+        masks = _fill_masks(img.convert("RGB").crop(b))
+        red = masks["cooldown"]
+        rows = [v / 255 for v in red.resize((1, red.height), Image.BOX).tobytes()]
+        # the bottom edge of the red; our timer's text over it can thin rows but never adds red
+        low = max((y for y, v in enumerate(rows) if v > 0.15), default=-1)
+        frac = (low + 1) / max(1, red.height)
+        if frac >= 0.04:
+            out.append(("cooldown", round(frac, 3)))
+        else:
+            out.append(("equipped" if masks["equipped"].histogram()[255] > masks["ready"].histogram()[255]
+                        else "ready", 0.0))
+    return out
+
+
+SLOT_DIGIT_W = [4, 8, 6, 9, 8, 8, 8, 8, 8, 8]  # widths of 1..9, 0 in assets/slot_digits.png (10 px tall)
+_slot_digits = {}
+
+
+def _slot_glyph(img, box):
+    """The slot number printed in a slot's top-left corner, cut to its ink and scaled to 10 px tall."""
+    from PIL import Image
+    x0, y0, x1, y1 = box
+    g = img.convert("L").crop((x0 + 1, y0 + 1, x0 + round((x1 - x0) * .24), y0 + round((y1 - y0) * .23)))
+    bb = g.point(lambda v: 255 if v > 150 else 0).getbbox()
+    if not bb:
+        return None
+    g = g.crop(bb)
+    return g.resize((max(1, round(g.width * 10 / g.height)), 10), Image.LANCZOS)
+
+
+def slot_digit_costs(img, box):
+    """{digit: mismatch} of a slot's number against each of 1-0 (lower is closer)."""
+    from PIL import Image
+    if not _slot_digits:
+        strip, x = Image.open(resource("assets/slot_digits.png")).convert("L"), 0
+        for d, w_ in zip(DIGITS, SLOT_DIGIT_W):
+            _slot_digits[d] = strip.crop((x, 0, x + w_, 10))
+            x += w_
+    g = _slot_glyph(img, box)
+    if g is None:
+        return {d: 1.0 for d in DIGITS}
+    out = {}
+    for d, t in _slot_digits.items():
+        a = g.resize(t.size, Image.BILINEAR).tobytes()
+        out[d] = sum(abs(p - q) for p, q in zip(a, t.tobytes())) / (255 * t.width * 10) \
+            + 0.15 * abs(g.width - t.width) / t.width
     return out
 
 
@@ -667,23 +714,57 @@ def parse_slot(lines):
 def read_slot(img, box):
     """(digit or None, name) printed on a slot; (None, '') if Windows can't read it."""
     from PIL import Image, ImageOps
+    from collections import Counter
     x0, y0, x1, y1 = box
     c = img.crop((x0 - 3, y0, x1 + 3, y1)).convert("L")  # names run to the slot's edges
-    k = max(1, round(200 / c.height))  # the reader wants big letters: dark on light
-    big = ImageOps.expand(ImageOps.invert(c.resize((c.width * k, c.height * k), Image.LANCZOS)), 30, 219)
-    try:
-        return parse_slot(_ocr_lines(big.convert("RGB")))
-    except Exception:  # no text reader on this PC (or no OCR language installed)
-        return None, ""
+    reads = []
+    for h in (170, 200, 240):  # the small font reads a little differently at each size: take a vote
+        k = max(1, round(h / c.height))  # the reader wants big letters: dark on light
+        big = ImageOps.expand(ImageOps.invert(c.resize((c.width * k, c.height * k), Image.LANCZOS)), 30, 219)
+        try:
+            reads.append(parse_slot(_ocr_lines(big.convert("RGB"))))
+        except Exception:  # no text reader on this PC (or no OCR language installed)
+            return None, ""
+    names = Counter(n for _, n in reads if n)
+    best = max(names, key=lambda n: (names[n], len(n))) if names else ""
+    return next((d for d, _ in reads if d), None), best
 
 
-def number_slots(read):
-    """The slot digit of each slot, left to right, from the digits that could be read (None = unread)."""
-    if len(read) == 10:
-        return DIGITS[:]
-    offs = [DIGITS.index(d) - i for i, d in enumerate(read) if d in DIGITS]
-    off = max(set(offs), key=offs.count) if offs else 0
-    return [DIGITS[i + off] if 0 <= i + off < 10 else None for i in range(len(read))]
+def number_slots(costs):
+    """The digit of each slot, left to right, from each slot's {digit: mismatch}. Empty slots are hidden
+    in the game, so numbers can skip, but they always go up: pick the rising run that matches best."""
+    n = len(costs)
+    if not n or n > 10:
+        return [None] * n
+    inf = float("inf")
+    best = [[inf] * 10 for _ in range(n)]
+    back = [[0] * 10 for _ in range(n)]
+    for v in range(10):
+        best[0][v] = costs[0][DIGITS[v]]
+    for i in range(1, n):
+        for v in range(i, 10):
+            u = min(range(v), key=lambda u: best[i - 1][u])
+            best[i][v], back[i][v] = best[i - 1][u] + costs[i][DIGITS[v]], u
+    v = min(range(10), key=lambda v: best[n - 1][v])
+    out = [v]
+    for i in range(n - 1, 0, -1):
+        v = back[i][v]
+        out.append(v)
+    return [DIGITS[v] for v in reversed(out)]
+
+
+def cooldown_length(samples):
+    """Full cooldown in seconds from (time, red left) samples, by the straight-line rate the red drains;
+    None until there's enough to go on."""
+    pts = [(t, f) for t, f in samples if 0.04 < f < 0.97]
+    if len(pts) < 4 or pts[-1][0] - pts[0][0] < 0.6 or pts[0][1] - pts[-1][1] < 0.04:
+        return None
+    n = len(pts)
+    mt, mf = sum(t for t, _ in pts) / n, sum(f for _, f in pts) / n
+    var = sum((t - mt) ** 2 for t, _ in pts)
+    slope = sum((t - mt) * (f - mf) for t, f in pts) / var if var else 0
+    total = -1 / slope if slope < 0 else None
+    return total if total and 0.5 <= total <= 600 else None
 
 
 def hud_box(W_, H_):
@@ -710,7 +791,7 @@ def read_stamina(hud):
 def hotbar_loop(engine):
     """While Roblox is in front: find the slots, read their names, watch cooldowns and stamina."""
     from PIL import ImageGrab
-    boxes, names_at, find_at, stam_at = [], 0.0, 0.0, 0.0
+    boxes, find_at, stam_at = [], 0.0, 0.0
     while True:
         c = engine.cfg
         busy = (c["style_return"] or c["skip_cd"] or c["slots_off"] or c["cd_timers"] or c["stamina_bar"])
@@ -729,13 +810,11 @@ def hotbar_loop(engine):
                     boxes = []
                     continue
                 states = slot_states(img, found)
-                same = len(found) == len(boxes) and all(abs(a[0] - b[0]) <= 3 for a, b in zip(found, boxes))
                 boxes = found
-                if not same or now - names_at > 10:
-                    names_at = now
-                    engine.update_slots(boxes, states, [read_slot(img, b) for b in boxes], now)
-                else:
-                    engine.update_states(states, now)
+                digits = number_slots([slot_digit_costs(img, b) for b in boxes])
+                # a slot on cooldown has red text and maybe our timer over it: keep the name read before
+                names = [None if st == "cooldown" else read_slot(img, b)[1] for b, (st, _) in zip(boxes, states)]
+                engine.update_slots(boxes, states, digits, names, now)
             else:
                 x0, y0, x1 = boxes[0][0], boxes[0][1], boxes[-1][2]
                 strip = ImageGrab.grab((L + x0, T + y0, L + x1, T + boxes[0][3]))
@@ -863,11 +942,11 @@ DEFAULTS = {"autorun": False, "autoclick": False, "q_click": False, "only_roblox
             "menu_vk": VK_F5, "menu_name": "F5", "toggle_vk": VK_F6, "toggle_name": "F6",
             "gank_alert": False, "gank_discord": False, "webhook_url": "", "discord_id": "", "unlocked": False,
             "style_return": False, "auto_use": False, "skip_cd": False, "style_slot": "1",
-            "use_delay": 40, "return_delay": 90, "slots_off": [], "cd_timers": False, "cooldowns": {},
+            "use_delay": 40, "return_delay": 90, "slots_off": [], "cd_timers": False, "skill_cds": {},
             "stamina_bar": False, "stam_num": True, "stam_lock": False, "stam_x": 58, "stam_y": 38,
-            "stam_size": 100}
+            "stam_w": 14, "stam_h": 150}
 LIMITS = {"use_delay": (0, 300), "return_delay": (20, 600), "stam_x": (0, 100), "stam_y": (0, 100),
-          "stam_size": (60, 200), "afk_vk": (1, 254), "menu_vk": (1, 254), "toggle_vk": (1, 254), "dot_x": (0, 100), "dot_y": (0, 100), "run_hold": (70, 300), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
+          "stam_w": (6, 60), "stam_h": (60, 400), "afk_vk": (1, 254), "menu_vk": (1, 254), "toggle_vk": (1, 254), "dot_x": (0, 100), "dot_y": (0, 100), "run_hold": (70, 300), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
 
 
 def load_cfg(path=None):
@@ -890,7 +969,7 @@ def load_cfg(path=None):
     if cfg["style_slot"] not in DIGITS:
         cfg["style_slot"] = "1"
     cfg["slots_off"] = [d for d in DIGITS if d in cfg["slots_off"]]
-    cfg["cooldowns"] = {k: float(v) for k, v in cfg["cooldowns"].items()
+    cfg["skill_cds"] = {k: float(v) for k, v in cfg["skill_cds"].items()
                         if isinstance(k, str) and isinstance(v, (int, float)) and 0 < v <= 600}
     return cfg
 
@@ -931,7 +1010,7 @@ class Engine:
         self.m1 = self.m1_blocked = False
         self.q_held = False              # Q held down for the hold-Q clicker
         self.pending = 0
-        self.slots = {}                  # digit -> {"box", "state", "name", "cd_start"}, from hotbar_loop
+        self.slots = {}                  # digit -> {"box", "state", "red", "name", "samples"}, from hotbar_loop
         self.slot_digits = []            # digit of each slot box, left to right (None = unknown)
         self.stamina = None              # % read off the HUD, None = no bar seen
         self.slot_press = 0              # counts slot presses, so an old timer can't act on a new one
@@ -974,45 +1053,55 @@ class Engine:
         return self.enabled and not self.chat and self.in_game()
 
     # -- hotbar (fed by hotbar_loop)
-    def update_slots(self, boxes, states, reads, now):
-        digits = number_slots([d for d, _ in reads])
+    def update_slots(self, boxes, states, digits, names, now):
+        """A fresh look at the hotbar: slot boxes, their (state, red), digits and names (None = keep)."""
         old, new = self.slots, {}
-        for d, b, st, (_, name) in zip(digits, boxes, states, reads):
+        for d, b, st, name in zip(digits, boxes, states, names):
             if d is None:
                 continue
-            o = old.get(d, {})
-            if o.get("box") and abs(o["box"][0] - b[0]) <= 3 and (not name or st == "cooldown"):
-                name = o.get("name", "")  # red cooldown text (and our timer over it) read badly: keep the last
-            new[d] = {"box": b, "state": o.get("state", st), "name": name, "cd_start": o.get("cd_start")}
+            o = old.get(d)
+            if o and (name is None or not name or difflib.SequenceMatcher(None, name, o["name"]).ratio() > 0.6):
+                name = o["name"]  # unread, or the same skill read slightly differently: keep the first read
+            name = name or ""
+            same = o and o["name"] == name
+            new[d] = {"box": b, "state": o["state"] if same else st[0], "red": o["red"] if same else st[1],
+                      "name": name, "samples": o["samples"] if same else []}
         self.slots, self.slot_digits = new, digits
         self.update_states(states, now)
         self.ui_events.put(("slots", None))
 
     def update_states(self, states, now):
-        """New fill states of the slot boxes, left to right; times each cooldown and learns its length."""
-        slots = self.slots
-        for d, st in zip(self.slot_digits, states):
-            s = slots.get(d)
+        """New (state, red) of the slot boxes, left to right. While a slot cools down, the red fill drains
+        at a steady rate: that rate gives its full length, which is learned once per skill."""
+        for d, (st, red) in zip(self.slot_digits, states):
+            s = self.slots.get(d)
             if not s:
                 continue
-            if st == "cooldown" and s["state"] != "cooldown":
-                s["cd_start"] = now
-            elif st != "cooldown" and s["state"] == "cooldown" and s["cd_start"]:
-                dur, s["cd_start"] = now - s["cd_start"], None
-                cds = self.cfg["cooldowns"]
-                if self.cfg["cd_timers"] and s["name"] and s["name"] not in cds and 0.5 <= dur <= 600:
-                    cds[s["name"]] = round(dur, 1)
+            if st == "cooldown":
+                if s["state"] != "cooldown":
+                    s["samples"] = []
+                s["samples"] = (s["samples"] + [(now, red)])[-80:]
+            elif s["state"] == "cooldown":
+                total = cooldown_length(s["samples"])
+                cds = self.cfg["skill_cds"]
+                if total and self.cfg["cd_timers"] and s["name"] and s["name"] not in cds:
+                    cds[s["name"]] = round(total, 1)
                     self.save()
                     self.ui_events.put(("slots", None))
-            s["state"] = st
+                s["samples"] = []
+            s["state"], s["red"] = st, red
 
     def cooldown_left(self, d, now=None):
-        """Seconds left on a slot's cooldown, if it's cooling down and its length has been learned."""
+        """Seconds left on a slot's cooldown: the red still showing times the skill's full length (saved,
+        or worked out from how fast the red is draining)."""
         s = self.slots.get(d)
-        cd = s and self.cfg["cooldowns"].get(s["name"])
-        if not (cd and s["state"] == "cooldown" and s["cd_start"]):
+        if not (s and s["state"] == "cooldown" and s["samples"]):
             return None
-        return max(0.0, cd - ((now or time.monotonic()) - s["cd_start"]))
+        total = self.cfg["skill_cds"].get(s["name"]) or cooldown_length(s["samples"])
+        if not total:
+            return None
+        t, red = s["samples"][-1]
+        return max(0.0, red * total - ((now or time.monotonic()) - t))
 
     # -- skills: disabled slots, skip on cooldown, back to your style
     def slot_blocked(self, d):
@@ -1027,11 +1116,11 @@ class Engine:
         c = self.cfg
         self.slot_press += 1
         self.await_use = None
-        if d == c["style_slot"] or not c["style_return"]:
+        if d == c["style_slot"]:
             return
-        if c["auto_use"]:
+        if c["auto_use"]:  # click for you (then back to the style, if that's on)
             threading.Thread(target=self._auto_use, args=(self.slot_press,), daemon=True).start()
-        else:
+        elif c["style_return"]:
             self.await_use = self.slot_press
 
     def _auto_use(self, press):
@@ -1041,7 +1130,8 @@ class Engine:
         self.send_mouse(True)
         time.sleep(0.02)
         self.send_mouse(False)
-        self._back_to_style(press)
+        if self.cfg["style_return"]:
+            self._back_to_style(press)
 
     def _back_to_style(self, press):
         time.sleep(self.cfg["return_delay"] / 1000)
@@ -1430,7 +1520,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "2.0.0"          # bump for every release; the tag is "v" + VERSION
+VERSION = "2.1.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -1893,7 +1983,7 @@ def run_ui(engine, tray=None):
 
     def forget_cd(d):
         s = engine.slots.get(d)
-        if s and cfg["cooldowns"].pop(s["name"], None) is not None:
+        if s and cfg["skill_cds"].pop(s["name"], None) is not None:
             engine.save()
             refresh_skills()
 
@@ -1926,7 +2016,7 @@ def run_ui(engine, tray=None):
             col = {"ready": GREEN, "equipped": AMBER, "cooldown": RED}.get(s["state"]) if s else FAINT
             r["state"].config(fg=col)
             left_ = engine.cooldown_left(d, now)
-            cdv = s and cfg["cooldowns"].get(s["name"])
+            cdv = s and cfg["skill_cds"].get(s["name"])
             r["cd"].config(text=f"{left_:.1f}s" if left_ is not None else (f"{cdv:g}s" if cdv else ""),
                            fg=RED if left_ is not None else MUTED)
             if style:
@@ -2020,7 +2110,8 @@ def run_ui(engine, tray=None):
                first=True)
     toggle_row(c, "Show the number", "Percent, under the bar.", "stam_num")
     toggle_row(c, "Lock in place", "Clicks go straight through it to the game.", "stam_lock")
-    slider(c, "Size", "%", "stam_size")
+    slider(c, "Width", "px", "stam_w")
+    slider(c, "Height", "px", "stam_h")
     c = card(left)
     prev_row = tk.Frame(c, bg=PANEL)
     prev_row.pack(fill="x")
@@ -2265,7 +2356,8 @@ def run_ui(engine, tray=None):
                  "v": random.uniform(0.25, 0.7) * S, "ph": random.uniform(0, 6.3)}
             b["id"] = side.create_oval(0, 0, 0, 0, outline=mix(BUBBLE, BG, 0.2), width=1, tags="bubble")
             bubbles.append(b)
-        side.tag_raise("bubble", "bg")
+        side.tag_lower("bubble")  # behind the nav and logo, just above the gradient
+        side.tag_lower("bg")
         place_bottom(h)
 
     def move_bubbles(h, now):
@@ -2360,8 +2452,8 @@ def run_ui(engine, tray=None):
                 stamwin.withdraw()
                 stam_state[0] = None
             return
-        k_ = cfg["stam_size"] / 100
-        bw, bh = max(6, px(14 * k_)), px(150 * k_)
+        k_ = max(0.7, min(1.6, cfg["stam_w"] / 14))  # the number grows with the bar's width
+        bw, bh = px(cfg["stam_w"]), px(cfg["stam_h"])
         ww, wh = bw + px(12), bh + px(12) + (px(22 * k_) if cfg["stam_num"] else 0)
         if dragging[0]:
             x, y = stam_state[0][0], stam_state[0][1]
@@ -2897,7 +2989,7 @@ def selftest():
 
     # stat check: finds a drawn stats panel (any size), crops it with its border and top tab,
     # and ignores a scene without one or plain grey with no border
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageChops, ImageDraw
     for scale in (1.0, 1.6):
         S = lambda v: round(v * scale)  # noqa: E731
         scr = Image.new("RGB", (S(1280), S(720)), (40, 60, 110))
@@ -2946,39 +3038,77 @@ def selftest():
             d.rectangle((x, round(985 * k), x + round(56 * k), round(1036 * k)), fill=SLOT_FILLS[f])
             d.text((x + 4, round(990 * k)), str(i + 1), fill=(255, 255, 255))
         boxes = find_hotbar(scr)
-        assert len(boxes) == 8 and slot_states(scr, boxes) == fills, (W_, boxes)
+        assert len(boxes) == 8 and [st for st, _ in slot_states(scr, boxes)] == fills, (W_, boxes)
         assert read_stamina(scr.crop(hud_box(W_, H_))) is None
         d.rectangle((round(40 * k), round(220 * k), round(500 * k), round(236 * k)), fill=(60, 140, 245))
         d.rectangle((round(500 * k), round(220 * k), round(615 * k), round(236 * k)), fill=(66, 66, 66))
         assert abs(read_stamina(scr.crop(hud_box(W_, H_))) - 80) <= 1, read_stamina(scr.crop(hud_box(W_, H_)))
     assert find_hotbar(Image.new("RGB", (1920, 1080), (36, 36, 36))) == []  # a grey wall isn't a hotbar
-    assert number_slots([None, "2", None, "4"]) == ["1", "2", "3", "4"]
-    assert number_slots([None] * 10) == DIGITS and number_slots([None, None]) == ["1", "2"]
-    assert number_slots(["3", None]) == ["3", "4"]
+    # numbers: empty slots are hidden, so they skip, but always go up left to right
+    near = lambda d: {x: (0.0 if x == d else 0.3) for x in DIGITS}  # noqa: E731
+    vague = {x: 0.3 for x in DIGITS}
+    assert number_slots([near("1"), near("2"), near("3"), near("5"), near("6")]) == ["1", "2", "3", "5", "6"]
+    assert number_slots([near("1"), near("3"), near("3"), near("5")]) == ["1", "2", "3", "5"]  # 3,3 can't be
+    assert number_slots([vague] * 10) == DIGITS and number_slots([]) == []
+    for k_ in (1, 1.5):  # real slot numbers from a 10-slot hotbar, with slot 4 missing
+        hb = Image.new("RGB", (round(760 * k_), round(70 * k_)), (40, 40, 60))
+        dd = ImageDraw.Draw(hb)
+        boxes = []
+        slot_digit_costs(hb, (0, 0, 9, 9))  # loads the glyphs
+        for i, dgt in enumerate("1235678"):
+            x = round((10 + i * 69) * k_)
+            b_ = (x, round(10 * k_), x + round(56 * k_), round(61 * k_))
+            dd.rectangle(b_, fill=SLOT_FILLS["ready"])
+            gl = _slot_digits[dgt]
+            gl = gl.resize((max(1, round(gl.width * 0.8 * k_)), round(8 * k_)), Image.LANCZOS)
+            box_ = hb.crop((x + round(4 * k_), b_[1] + round(3 * k_), x + round(4 * k_) + gl.width,
+                            b_[1] + round(3 * k_) + gl.height))
+            hb.paste(ImageChops.lighter(box_, gl.convert("RGB")), (x + round(4 * k_), b_[1] + round(3 * k_)))
+            boxes.append(b_)
+        assert number_slots([slot_digit_costs(hb, b_) for b_ in boxes]) == list("1235678"), k_
     assert parse_slot(["5", "Question", "Mark Kick"]) == ("5", "Question Mark Kick")
     assert parse_slot(["Pancakes x8"]) == (None, "Pancakes") and parse_slot([]) == (None, "")
+    # the red cooldown fill drains from the bottom up: how much is left = how much time is left
+    scr = Image.new("RGB", (200, 100), (0, 0, 0))
+    dd = ImageDraw.Draw(scr)
+    for i, frac in enumerate((1.0, 0.5, 0.1, 0.0)):
+        dd.rectangle((10 + i * 45, 10, 50 + i * 45, 50), fill=SLOT_FILLS["ready"])
+        if frac:
+            dd.rectangle((10 + i * 45, 10, 50 + i * 45, 10 + round(41 * frac) - 1), fill=SLOT_FILLS["cooldown"])
+    got = slot_states(scr, [(10 + i * 45, 10, 51 + i * 45, 51) for i in range(4)])
+    assert [g[0] for g in got] == ["cooldown"] * 3 + ["ready"] and abs(got[1][1] - 0.5) < 0.05, got
+    assert abs(cooldown_length([(t / 10, 1 - t / 100) for t in range(5, 40)]) - 10) < 0.01
+    assert cooldown_length([(0, 0.5), (0.1, 0.49)]) is None
 
     # skills: slot keys, disabled slots, skip on cooldown, back to your style
     out.clear()
     kept_binds = e.cfg["binds"]
     e.cfg.update(binds={}, style_slot="1", use_delay=30, return_delay=20, style_return=False, skip_cd=False,
-                 auto_use=False, slots_off=["3"], cd_timers=True, cooldowns={})
+                 auto_use=False, slots_off=["3"], cd_timers=True, skill_cds={})
     e.rebuild()
-    e.update_slots([(0, 0, 9, 9)] * 3, ["ready"] * 3, [("1", "Taekwondo"), ("2", "Icebreaker"), ("3", "Kick")], 0.0)
+    R = ("ready", 0.0)
+    e.update_slots([(0, 0, 9, 9)] * 3, [R] * 3, ["1", "2", "3"], ["Taekwondo", "Icebreaker", "Kick"], 0.0)
     assert e.on_key(0x33, 4, 0, True) and e.on_key(0x33, 4, 0, False) and out == []  # 3 is off: swallowed
     assert not e.on_key(0x32, 3, 0, True) and not e.on_key(0x32, 3, 0, False)  # 2 passes
-    e.update_states(["ready", "cooldown", "ready"], 1.0)
+    e.update_states([R, ("cooldown", 0.95), R], 1.0)
     assert not e.on_key(0x32, 3, 0, True) and not e.on_key(0x32, 3, 0, False)  # skip off: still passes
     e.cfg["skip_cd"] = True
     assert e.on_key(0x32, 3, 0, True) and e.on_key(0x32, 3, 0, False)  # on cooldown: blocked
-    assert abs(e.cooldown_left("2", 1.0) or 0) == 0 and "Icebreaker" not in e.cfg["cooldowns"]
-    e.update_states(["ready", "ready", "ready"], 13.5)  # cooled down after 12.5 s: learned, once
-    assert e.cfg["cooldowns"] == {"Icebreaker": 12.5}, e.cfg["cooldowns"]
-    e.update_states(["ready", "cooldown", "ready"], 20.0)
-    assert e.cooldown_left("2", 24.0) == 8.5
-    e.update_states(["ready", "ready", "ready"], 40.0)
-    assert e.cfg["cooldowns"] == {"Icebreaker": 12.5} and e.cooldown_left("2") is None
-    # auto use: switch, click, then back to the style slot (1)
+    for i in range(2, 40):  # a 10 s cooldown draining
+        e.update_states([R, ("cooldown", round(1 - i * 0.025, 3)), R], 1.0 + i * 0.25)
+    assert abs(e.cooldown_left("2", 10.75) - 0.25) < 0.05, e.cooldown_left("2", 10.75)
+    e.update_states([R, R, R], 11.0)
+    assert abs(e.cfg["skill_cds"]["Icebreaker"] - 10) < 0.2 and e.cooldown_left("2") is None, e.cfg["skill_cds"]
+    e.update_states([R, ("cooldown", 0.8), R], 20.0)
+    assert abs(e.cooldown_left("2", 20.0) - 8) < 0.2  # learned: known from the first look
+    e.update_states([R, R, R], 30.0)
+    # auto use on its own: switch and click, nothing else
+    e.cfg.update(auto_use=True, slots_off=[], skip_cd=False)
+    e.on_key(0x32, 3, 0, True); e.on_key(0x32, 3, 0, False)
+    time.sleep(0.15)
+    assert out == [("M", "d"), ("M", "u")], out
+    out.clear()
+    # auto use + back to style: switch, click, then back to the style slot (1)
     e.cfg.update(style_return=True, auto_use=True, slots_off=[])
     assert not e.on_key(0x32, 3, 0, True)
     e.on_key(0x32, 3, 0, False)

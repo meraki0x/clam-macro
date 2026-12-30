@@ -119,7 +119,7 @@ if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     m = logo_mask()
     for f in os.listdir(OUT):  # drop images from older versions so they aren't bundled
-        if f.endswith(".png") and not f.startswith("stat_font"):  # stat_font*: real screenshots, keep
+        if f.endswith(".png") and not f.startswith(("stat_font", "slot_digits")):  # from real screenshots: keep
             os.remove(os.path.join(OUT, f))
     for k in (1, 2):
         icon_frame(m, 56 * k).save(os.path.join(OUT, f"logo@{k}x.png"))
