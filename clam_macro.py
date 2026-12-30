@@ -336,18 +336,25 @@ def find_stats_panel(img, f=4):
 
 # ---- stat gains: read the numbers off the panel ----------------------------------
 # The game's font is tiny and outlined, so Windows OCR misreads it. Each number is matched instead
-# against digit shapes cut from a real panel (assets/stat_font.png), with the panel scaled to its width.
+# against digit shapes cut from two real panels (assets/stat_font*.png), each number scaled to DIGIT_H tall.
 STAT_REF_W, DIGIT_H, STAT_MAX_COST = 459, 14, 0.27
 STAT_ROWS = [("Durability", "StrikingPower"), ("UpperBodyMuscle", "StrikingSpeed"),
              ("LowerBodyMuscle", "Stamina"), ("RunningSpeed", "BoneCondition"), ("Fat", None)]
-# numbers in stat_font.png: (top, bottom, left, right), their text, and the cut between each character
-_FONT_SRC = [((86, 104, 136, 196), "2850.19", [137, 147, 156, 166, 177, 180, 185, 196]),
+# numbers in two real panels at different sizes: (top, bottom, left, right), text, cut between each character
+_FONT_SRC = {"stat_font.png": [((86, 104, 136, 196), "2850.19", [137, 147, 156, 166, 177, 180, 185, 196]),
              ((110, 128, 358, 410), "486.12", [360, 370, 380, 390, 393, 399, 410]),
              ((133, 149, 329, 392), "3022.36", [330, 339, 350, 360, 369, 372, 381, 392]),
              ((156, 174, 173, 204), "974", [174, 183, 193, 203]),
              ((86, 104, 352, 410), "1059.38", [352, 358, 369, 378, 387, 390, 399, 410]),
              ((110, 128, 168, 213), "120.80", [168, 174, 182, 191, 194, 202, 213]),
-             ((133, 149, 169, 209), "120.01", [169, 175, 183, 192, 194, 203, 209])]
+             ((133, 149, 169, 209), "120.01", [169, 175, 183, 192, 194, 203, 209])],
+             "stat_font2.png": [((67, 83, 103, 154), "2850.19", [103, 112, 121, 128, 137, 139, 145, 154]),
+             ((88, 104, 290, 334), "486.12", [290, 301, 309, 317, 320, 325, 334]),
+             ((107, 122, 266, 319), "3023.73", [266, 274, 284, 291, 299, 301, 311, 319]),
+             ((127, 143, 126, 167), "977.21", [126, 135, 143, 152, 154, 161, 167]),
+             ((424, 443, 155, 210), "278.24", [155, 166, 174, 185, 188, 199, 210]),
+             ((264, 280, 130, 160), "0.77", [130, 140, 143, 150, 160]),
+             ((405, 422, 107, 135), "1.69", [107, 113, 116, 125, 135])]}
 _digits = []
 
 
@@ -366,7 +373,7 @@ def _text_rows(g):
             y0 = y
             while y < H_ and any(d[y * w:(y + 1) * w]):
                 y += 1
-            if y - y0 >= 8:  # not the thin underline below a title
+            if y - y0 >= max(5, H_ // 70):  # not the thin underline below a title
                 rows.append((y0, y))
         y += 1
     return rows
@@ -400,50 +407,85 @@ def _number_img(g, x0, x1, y0, y1):
     rows = [y for y in range(m.height) if any(d[y * w:(y + 1) * w])]
     c = g.crop((x0, y0 + rows[0], x1, y0 + rows[-1] + 1))
     k = DIGIT_H / c.height
-    return c.resize((max(1, round(c.width * k)), DIGIT_H), Image.LANCZOS), k
+    dot = _find_dot(c)
+    return c.resize((max(1, round(c.width * k)), DIGIT_H), Image.LANCZOS), k, \
+        dot and (round(dot[0] * k), max(round(dot[0] * k) + 1, round(dot[1] * k)))
 
 
 def _digit_shapes():
     if not _digits:
         from PIL import Image
-        g = Image.open(resource("assets/stat_font.png")).convert("L")
-        for (y0, y1, x0, x1), text, cuts in _FONT_SRC:
-            img, k = _number_img(g, x0, x1, y0, y1)
-            for ch, a, b in zip(text, cuts, cuts[1:]):
-                _digits.append((ch, img.crop((round((a - x0) * k), 0, round((b - x0) * k), DIGIT_H))))
+        for name, nums in _FONT_SRC.items():
+            g = Image.open(resource("assets/" + name)).convert("L")
+            for (y0, y1, x0, x1), text, cuts in nums:
+                img, k, _ = _number_img(g, x0, x1, y0, y1)
+                for ch, a, b in zip(text, cuts, cuts[1:]):
+                    _digits.append((ch, img.crop((round((a - x0) * k), 0, round((b - x0) * k), DIGIT_H))))
     return _digits
 
 
-def _read_number(img):
-    """Best split of a number image into digit shapes: (text, mismatch per column). One dot, never first or last."""
+def _read_digits(img, n=None):
+    """Best split of an image into digit shapes (exactly n of them if given): (text, total mismatch)."""
     from PIL import Image
-    W_, inf = img.width, float("inf")
-    best = [[(inf, "")] * (W_ + 1) for _ in (0, 1)]  # [dot used yet][columns covered]
+    W_, inf, k = img.width, float("inf"), (n or 0) + 1
+    best = [[(inf, "")] * (W_ + 1) for _ in range(k)]  # [digits so far, capped when n is None][columns]
     best[0][0] = (0.0, "")
     for b in range(1, W_ + 1):
-        for st in (0, 1):
-            for ch, t in _digit_shapes():
-                if ch == "." and (st or b == W_):
+        for st in range(k):
+            for src in ((st - 1,) if n else (0,)):
+                if src < 0:
                     continue
-                src, wt = 0 if ch == "." else st, t.width
-                for ws in range(max(1, round(wt * .8)), round(wt * 1.25) + 1):
-                    a = b - ws
-                    if a < 0 or best[src][a][0] == inf or (ch == "." and a == 0):
+                for ch, t in _digit_shapes():
+                    if ch == ".":
                         continue
-                    seg = img.crop((a, 0, b, DIGIT_H)).resize((wt, DIGIT_H), Image.BILINEAR).tobytes()
-                    diff = sum(abs(p - q) for p, q in zip(seg, t.tobytes())) / 255 / DIGIT_H * ws / wt
-                    cost = best[src][a][0] + diff + 0.6  # a little per character, so digits aren't split
-                    if cost < best[st][b][0]:
-                        best[st][b] = (cost, best[src][a][1] + ch)
-    cost, text = min(best[0][W_], best[1][W_])
-    return text, cost / max(1, W_)
+                    wt = t.width
+                    for ws in range(max(1, round(wt * .8)), round(wt * 1.25) + 1):
+                        a = b - ws
+                        if a < 0 or best[src][a][0] == inf:
+                            continue
+                        seg = img.crop((a, 0, b, DIGIT_H)).resize((wt, DIGIT_H), Image.BILINEAR).tobytes()
+                        diff = sum(abs(p - q) for p, q in zip(seg, t.tobytes())) / 255 / DIGIT_H * ws / wt
+                        cost = best[src][a][0] + diff + 0.6  # a little per digit, so digits aren't split
+                        if cost < best[st][b][0]:
+                            best[st][b] = (cost, best[src][a][1] + ch)
+    return best[k - 1][W_][1], best[k - 1][W_][0]
+
+
+def _find_dot(img):
+    """(left, right) columns of the decimal dot in a number's unscaled crop, or None. The dot is the only mark
+    that sits low with nothing above it, and the panel always shows exactly 2 decimals after it."""
+    d, w, h = _ink(img).tobytes(), img.width, img.height
+    low = [any(d[y * w + x] for y in range(h)) and not any(d[y * w + x] for y in range(h * 11 // 20))
+           for x in range(w)]
+    runs, x = [], 0
+    while x < w:
+        if low[x]:
+            a = x
+            while x < w and low[x]:
+                x += 1
+            runs.append((a, x))
+        else:
+            x += 1
+    ok = [r for r in runs if r[0] > h * .3 and r[1] - r[0] <= h * .3 and h * .75 <= w - r[1] <= h * 1.75]
+    return ok[-1] if ok else None
+
+
+def _read_number(img, dot=None):
+    """The number in a DIGIT_H-tall image, its dot at these columns if any: (text, mismatch per column)."""
+    if not dot:
+        text, cost = _read_digits(img)
+        return text, cost / max(1, img.width)
+    whole, c1 = _read_digits(img.crop((0, 0, dot[0], DIGIT_H)))
+    frac, c2 = _read_digits(img.crop((dot[1], 0, img.width, DIGIT_H)), 2)
+    return whole + "." + frac, (c1 + c2) / max(1, img.width - (dot[1] - dot[0]))
 
 
 def read_stats(panel):
     """{stat: value} for the stats it can read with confidence off a cropped stats panel."""
     from PIL import Image
     g = panel.convert("L")
-    g = g.resize((STAT_REF_W, round(g.height * STAT_REF_W / g.width)), Image.LANCZOS)
+    if g.width > STAT_REF_W:  # shrinking a big panel to the samples' size is safe; enlarging blurs the digits
+        g = g.resize((STAT_REF_W, round(g.height * STAT_REF_W / g.width)), Image.LANCZOS)
     W_, H_ = g.size
     rows = _text_rows(g)
     if len(rows) < 6:
@@ -458,10 +500,12 @@ def read_stats(panel):
     out = {}
     for names, (y0, y1), halves in lines:
         for name, (x0, x1) in zip(names, halves):
-            words = _word_runs(g, y0, y1, x0, x1) if name else []
-            if len(words) < 2:  # need a name and then the number
+            words = [r for r in _word_runs(g, y0, y1, x0, x1) if r[1] - r[0] >= 2] if name else []
+            # need a name, then a number no wider than 9 digits (wider means the name ran into it)
+            if len(words) < 2 or words[-1][1] - words[-1][0] > (y1 - y0) * 6:
                 continue
-            text, cost = _read_number(_number_img(g, words[-1][0], words[-1][1], y0, y1)[0])
+            img, _, dot = _number_img(g, words[-1][0], words[-1][1], y0, y1)
+            text, cost = _read_number(img, dot)
             if cost <= STAT_MAX_COST and re.fullmatch(r"\d+(\.\d+)?", text):
                 out[name] = float(text)
     return out
@@ -1086,7 +1130,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "1.7.0"          # bump for every release; the tag is "v" + VERSION
+VERSION = "1.7.1"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -2114,11 +2158,16 @@ def selftest():
     want = {"Durability": 2850.19, "StrikingPower": 1059.38, "StrikingSpeed": 486.12, "Stamina": 3022.36,
             "UpperBodyMuscle": 120.80, "LowerBodyMuscle": 120.01,
             "RunningSpeed": 974, "BoneCondition": 0, "Fat": 0, "Total Power": 273.12}
-    for k in (1, 1.5):
+    for k in (1, 1.5, 2.2):
         got = read_stats(ref.resize((round(ref.width * k), round(ref.height * k)), Image.LANCZOS))
         assert all(got.get(n, v) == v for n, v in want.items()), got  # never a wrong number
         assert len(set(got) & set(want)) >= 9, got
     assert read_stats(Image.new("RGB", (459, 560), (184, 184, 184))) == {}
+    got = read_stats(Image.open(resource("assets/stat_font2.png")))  # a second panel, smaller
+    want = {"Durability": 2850.19, "StrikingPower": 1158.92, "UpperBodyMuscle": 121.19,
+            "StrikingSpeed": 486.12, "LowerBodyMuscle": 120.01, "Stamina": 3023.73, "RunningSpeed": 977.21,
+            "BoneCondition": 0, "Fat": 0, "Total Power": 278.24}
+    assert all(want[n] == v for n, v in got.items()) and len(got) >= 8, got
     assert stat_gains({"Fat": 0, "Stamina": 3000.5}, {"Fat": 0, "Stamina": 3022.36, "New": 1}) == {"Stamina": 21.86}
 
     # gank: the combat marker (muted red band right above the black health bar) at any screen size
