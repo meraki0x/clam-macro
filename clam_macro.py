@@ -149,6 +149,7 @@ shell32.Shell_NotifyIconW.argtypes = [w.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
 kernel32.GetModuleHandleW.restype, kernel32.GetModuleHandleW.argtypes = w.HMODULE, [w.LPCWSTR]
 kernel32.GetTickCount.restype = w.DWORD
 kernel32.GetCurrentThreadId.restype = w.DWORD
+user32.GetAsyncKeyState.restype = ctypes.c_short
 kernel32.CreateMutexW.restype, kernel32.CreateMutexW.argtypes = w.HANDLE, [w.LPVOID, w.BOOL, w.LPCWSTR]
 kernel32.CloseHandle.argtypes = [w.HANDLE]
 
@@ -849,58 +850,77 @@ def read_stamina(hud):
     return round(100 * fracs[len(fracs) // 2])
 
 
+def slot_sig(img, box):
+    """A slot's name as a tiny picture: its white text cut to its own outline (so the slot box shifting a
+    pixel doesn't matter) and shrunk to 16x8. Another skill put there gives a different picture."""
+    from PIL import Image
+    x0, y0, x1, y1 = box
+    white = img.crop((x0 - 3, y0 + (y1 - y0) // 4, x1 + 3, y1)).convert("L").point(
+        lambda v: 255 if v > 200 else 0)  # below the slot number; names run to the slot's edges
+    bb = white.getbbox()
+    return white.crop(bb).resize((16, 8), Image.BOX).tobytes() if bb else bytes(128)
+
+
+def sig_same(a, b):
+    # measured: the same skill differs by under 1%, a different one by 9% or more
+    return a is not None and sum(abs(x - y) for x, y in zip(a, b)) <= 255 * len(a) * 0.04
+
+
 def hotbar_loop(engine):
-    """While Roblox is in front: find the slots, read their names, watch cooldowns and stamina."""
+    """While Roblox is in front: one screenshot per round, shared by the hotbar, stamina and combat checks
+    (and by screen_loop through engine.frame)."""
     from PIL import ImageGrab
-    boxes, find_at, stam_at, fight_at, stam_seen = [], 0.0, 0.0, 0.0, 0.0
+    boxes, sigs, find_at, stam_at, fight_at, stam_seen = [], {}, 0.0, 0.0, 0.0, 0.0
     while True:
         c = engine.cfg
-        busy = (c["style_return"] or c["skip_cd"] or c["slots_off"] or c["stamina_bar"])
-        time.sleep(0.1 if busy else 1)
+        time.sleep(0.2 if c["skip_cd"] or c["stamina_bar"] else 1)
         try:
             rect = client_rect(find_roblox()) if engine.focused() else None
             if not rect:
                 continue
             L, T, Wc, Hc = rect
             now = time.monotonic()
-            if not boxes or now - find_at > 2:  # where the slots are (and what's on them)
+            find = not boxes or now - find_at > 2
+            stam = c["stamina_bar"] and now - stam_at >= 0.2
+            fight = c["stamina_bar"] and c["stam_combat"] and now - fight_at >= 0.5
+            if not (find or stam or fight or (c["skip_cd"] and boxes)):
+                continue
+            img = ImageGrab.grab((L, T, L + Wc, T + Hc))
+            engine.frame = (now, rect, img)
+            if find:  # where the slots are, their numbers, and names of slots whose text changed
                 find_at = now
-                img = ImageGrab.grab((L, T, L + Wc, T + Hc))
                 found = find_hotbar(img)
-                if not found:
-                    boxes = []
-                    continue
-                states = slot_states(img, found)
-                boxes = found
-                digits = number_slots([slot_digit_costs(img, b) for b in boxes])
-                names = []
-                for b, (st, _), d in zip(boxes, states, digits):
-                    if st != "cooldown":
-                        names.append(read_slot(img, b)[1])
-                    elif not (engine.slots.get(d) or {}).get("name"):
-                        # first seen on cooldown: red text reads worse, so only trust a known move's name
-                        n = read_slot(img, b)[1]
-                        names.append(n if n and n in _known else None)
-                    else:
-                        names.append(None)  # keep the name read before
-                engine.update_slots(boxes, states, digits, names, now)
-            else:
-                x0, y0, x1 = boxes[0][0], boxes[0][1], boxes[-1][2]
-                strip = ImageGrab.grab((L + x0, T + y0, L + x1, T + boxes[0][3]))
-                engine.update_states(slot_states(strip, [(b[0] - x0, 0, b[2] - x0, b[3] - y0) for b in boxes]),
-                                     now)
-            if c["stamina_bar"] and now - stam_at > 0.2:
+                boxes = found or []
+                if found:
+                    states = slot_states(img, found)
+                    digits = number_slots([slot_digit_costs(img, b) for b in found])
+                    names = []
+                    for b, (st, _), d in zip(found, states, digits):
+                        sig, old = slot_sig(img, b), sigs.get(d)
+                        known = (engine.slots.get(d) or {}).get("name")
+                        if old and sig_same(old[0], sig) and (known or old[1] == st):
+                            names.append(None)  # same skill as before: keep its name
+                        elif st == "cooldown" and known:
+                            names.append(None)  # red changes the look: wait until it's ready
+                        else:
+                            n = read_slot(img, b)[1]
+                            if st == "cooldown":  # red text reads worse: only trust a known move's name
+                                n = n if n and n in _known else None
+                            sigs[d] = (sig, st)
+                            names.append(n)
+                    engine.update_slots(found, states, digits, names, now)
+            elif c["skip_cd"] and boxes:
+                engine.update_states(slot_states(img, boxes), now)
+            if stam:
                 stam_at = now
-                hb = hud_box(Wc, Hc)
-                st_ = read_stamina(ImageGrab.grab((L + hb[0], T + hb[1], L + hb[2], T + hb[3])))
+                st_ = read_stamina(img.crop(hud_box(Wc, Hc)))
                 if st_ is not None:
                     engine.stamina, stam_seen = st_, now
-                elif now - stam_seen > 2:  # a flash or a frame it couldn't read: keep the last value briefly
+                elif now - stam_seen > 2:  # a frame it couldn't read: keep the last value briefly
                     engine.stamina = None
-            if c["stamina_bar"] and c["stam_combat"] and now - fight_at > 0.5:
+            if fight:
                 fight_at = now
-                cb = combat_box(Wc, Hc)
-                engine.fighting = in_combat(ImageGrab.grab((L + cb[0], T + cb[1], L + cb[2], T + cb[3])), (Wc, Hc))
+                engine.fighting = in_combat(img.crop(combat_box(Wc, Hc)), (Wc, Hc))
         except Exception:
             log(traceback.format_exc())
             time.sleep(1)
@@ -943,7 +963,8 @@ def screen_loop(engine, tray=None):
                 stats_open = fighting = False
                 continue
             bbox = (rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3])
-            img = ImageGrab.grab(bbox)
+            f = engine.frame
+            img = f[2] if f and f[1] == rect and time.monotonic() - f[0] < 0.5 else ImageGrab.grab(bbox)
             box = find_stats_panel(img) if c["stat_check"] else None
             if box and not stats_open:
                 time.sleep(0.4)  # let it finish opening
@@ -1119,6 +1140,8 @@ class Engine:
         self.slots = {}                  # digit -> {"box", "state", "name"}, from hotbar_loop
         self.slot_digits = []            # digit of each slot box, left to right (None = unknown)
         self.stamina = None              # % read off the HUD, None = no bar seen
+        self.frame = None                # (time, client rect, screenshot): hotbar_loop's latest, shared
+        self.hook_tid = 0                # the hook thread, for turning the mouse hook on and off
         self.fighting = False            # the HUD's combat tag is up (read only for "stamina bar in combat")
         self.slot_press = 0              # counts slot presses, so an old timer can't act on a new one
         self.await_use = None            # slot_press waiting for your click (auto use off)
@@ -1135,6 +1158,17 @@ class Engine:
 
     def save(self):
         save_cfg(self.cfg, self.cfg_path)
+        self.refresh_mouse()
+
+    def wants_mouse(self):
+        """Only these need clicks or side buttons; without them the mouse hook stays off (no input lag)."""
+        c = self.cfg
+        return bool(c["autoclick"] or (c["style_return"] and not c["auto_use"]) or self.chat
+                    or self.capture is not None or any(src.startswith("m") for src in self._src))
+
+    def refresh_mouse(self):
+        if self.hook_tid:
+            user32.PostThreadMessageW(self.hook_tid, WM_MOUSE_REFRESH, 0, 0)
 
     def set_bind(self, digit, bind):
         binds = {d: b for d, b in self.cfg["binds"].items()
@@ -1283,6 +1317,7 @@ class Engine:
             return True
         if vk == VK_SLASH:
             self.chat = True
+            self.refresh_mouse()  # a click closes chat, so watch for it
             return False
         if not self.enabled:
             return False
@@ -1428,9 +1463,14 @@ class Engine:
         return result
 
     def afk_loop(self):
+        lii = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
         while True:
             time.sleep(1)
             try:
+                if user32.GetLastInputInfo(ctypes.byref(lii)):  # mouse too, even with the mouse hook off
+                    idle = ((kernel32.GetTickCount() - lii.dwTime) & 0xFFFFFFFF) / 1000
+                    if idle < 60:
+                        self.last_real = max(self.last_real, time.monotonic() - idle)
                 self.afk_step(time.monotonic())
             except Exception:
                 log(traceback.format_exc())
@@ -1475,16 +1515,32 @@ class Engine:
     def hook_loop(self, ready_evt=None, tray=None):
         procs = (HOOKPROC(self._kb_cb), HOOKPROC(self._ms_cb))  # keep refs alive
         hmod = kernel32.GetModuleHandleW(None)
-        hooks = []
+        kb, ms = [None], [None]
+        self.hook_tid = kernel32.GetCurrentThreadId()
+
+        def set_mouse(on):
+            if on and not ms[0]:
+                ms[0] = user32.SetWindowsHookExW(WH_MOUSE_LL, procs[1], hmod, 0)
+                if not ms[0]:
+                    self.hook_error = f"mouse hook install failed (error {ctypes.get_last_error()})"
+                    log(self.hook_error)
+            elif not on and ms[0]:
+                user32.UnhookWindowsHookEx(ms[0])
+                ms[0] = None
+                self.m1 = self.m1_blocked = False  # its release would never arrive now
+                for src in [x for x in self.held if x.startswith("m")]:
+                    self.send_key(self.held.pop(src), True)
 
         def install():
-            for h in hooks:
-                user32.UnhookWindowsHookEx(h)
-            hooks[:] = [user32.SetWindowsHookExW(WH_KEYBOARD_LL, procs[0], hmod, 0),
-                        user32.SetWindowsHookExW(WH_MOUSE_LL, procs[1], hmod, 0)]
-            if not all(hooks):
+            for h in (kb[0], ms[0]):
+                if h:
+                    user32.UnhookWindowsHookEx(h)
+            ms[0] = None
+            kb[0] = user32.SetWindowsHookExW(WH_KEYBOARD_LL, procs[0], hmod, 0)
+            if not kb[0]:
                 self.hook_error = f"hook install failed (error {ctypes.get_last_error()})"
                 log(self.hook_error)
+            set_mouse(self.wants_mouse())
             self.last_cb = kernel32.GetTickCount()
 
         install()
@@ -1496,11 +1552,20 @@ class Engine:
         lii = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
         msg = w.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_MOUSE_REFRESH and not msg.hWnd:
+                set_mouse(self.wants_mouse())
+                continue
             # Windows silently drops a low-level hook that ever times out; reinstall if input
             # kept arriving but our callbacks stopped.
             if msg.message == WM_TIMER and not msg.hWnd and user32.GetLastInputInfo(ctypes.byref(lii)):
-                gap = (lii.dwTime - self.last_cb) & 0xFFFFFFFF
-                if 1500 < gap < 0x80000000:  # also fires harmlessly while an admin window has focus
+                set_mouse(self.wants_mouse())
+                if ms[0]:
+                    gap = (lii.dwTime - self.last_cb) & 0xFFFFFFFF
+                    dead = 1500 < gap < 0x80000000  # also fires harmlessly while an admin window has focus
+                else:  # mouse moves don't reach us now: only a key held down without our hook hearing it
+                    dead = ((kernel32.GetTickCount() - self.last_cb) & 0xFFFFFFFF) > 1500 and \
+                        any(user32.GetAsyncKeyState(v) & 0x8000 for v in range(8, 255))
+                if dead:
                     install()
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
@@ -1509,6 +1574,7 @@ class Engine:
 # ---- system tray -------------------------------------------------------------
 TRAY_CLASS = "ClamMacroTray"
 WM_TRAY, WM_SHOW_EXISTING = 0x8001, 0x8002  # WM_APP + n
+WM_MOUSE_REFRESH = 0x8010  # thread message: turn the mouse hook on or off to match the settings
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 0x1, 0x2, 0x4, 0x10
 WM_LBUTTONDBLCLK, WM_RBUTTONUP = 0x203, 0x205
@@ -1596,7 +1662,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "2.4.1"          # bump for every release; the tag is "v" + VERSION
+VERSION = "2.5.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -3093,6 +3159,18 @@ def selftest():
                focused=lambda: focus[0], own=lambda: own[0], cfg_path=tmp,
                beep=lambda on: beeps.append(on))
     W_, D, U = VK_W, "d", "u"
+    # the mouse hook is only wanted for features that use the mouse
+    assert not e.wants_mouse()
+    for k_, v_ in (("autoclick", True), ("style_return", True)):
+        e.cfg[k_] = v_
+        assert e.wants_mouse(), k_
+        e.cfg[k_] = False
+    e.cfg["style_return"] = e.cfg["auto_use"] = True
+    assert not e.wants_mouse()  # auto use clicks for you: no need to wait for your click
+    e.cfg["style_return"] = e.cfg["auto_use"] = False
+    e.chat = True
+    assert e.wants_mouse()  # a click closes chat
+    e.chat = False
 
     # auto-run: real W passes through; a hold gets an added up + down after run_hold
     e.cfg.update(autorun=True, run_hold=30, tap_gap=15)
@@ -3351,6 +3429,13 @@ def selftest():
             d.text((x + 4, round(990 * k)), str(i + 1), fill=(255, 255, 255))
         boxes = find_hotbar(scr)
         assert len(boxes) == 8 and [st for st, _ in slot_states(scr, boxes)] == fills, (W_, boxes)
+        # names are read again only when a slot's text changes
+        b2 = boxes[1]
+        sig = slot_sig(scr, b2)
+        assert sig_same(sig, slot_sig(scr, b2)) and not sig_same(None, sig)
+        cx, cy = (b2[0] + b2[2]) // 2, (b2[1] + b2[3]) // 2
+        d.text((cx - round(18 * k), cy - round(4 * k)), "Kick", fill=(255, 255, 255))
+        assert not sig_same(sig, slot_sig(scr, b2))
         assert read_stamina(scr.crop(hud_box(W_, H_))) is None
         d.rectangle((round(40 * k), round(220 * k), round(500 * k), round(236 * k)), fill=(60, 140, 245))
         d.rectangle((round(500 * k), round(220 * k), round(615 * k), round(236 * k)), fill=(66, 66, 66))
