@@ -452,6 +452,32 @@ def _read_number(img, dot=None):
     return whole + "." + frac, (c1 + c2) / max(1, img.width - (dot[1] - dot[0]))
 
 
+def _read_dotted(img):
+    """Like _read_number but finds the dot by matching it too, for when it touches a digit: (text, cost)."""
+    from PIL import Image
+    W_, inf = img.width, float("inf")
+    # states: 0 nothing, 1 whole digits, 2 dot, 3 one decimal, 4 two decimals
+    nxt = {"d": {0: 1, 1: 1, 2: 3, 3: 4}, ".": {1: 2}}
+    best = [[(inf, "")] * (W_ + 1) for _ in range(5)]
+    best[0][0] = (0.0, "")
+    for b in range(1, W_ + 1):
+        for ch, t in _digit_shapes():
+            wt, tb, moves = t.width, t.tobytes(), nxt["." if ch == "." else "d"]
+            for ws in range(max(1, round(wt * .8)), round(wt * 1.25) + 1):
+                a, diff = b - ws, None
+                for src, dst in (moves.items() if a >= 0 else ()):
+                    if best[src][a][0] == inf:
+                        continue
+                    if diff is None:
+                        seg = img.crop((a, 0, b, DIGIT_H)).resize((wt, DIGIT_H), Image.BILINEAR).tobytes()
+                        diff = sum(abs(p - q) for p, q in zip(seg, tb)) / 255 / DIGIT_H * ws / wt
+                    cost = best[src][a][0] + diff + 0.6
+                    if cost < best[dst][b][0]:
+                        best[dst][b] = (cost, best[src][a][1] + ch)
+    end = min(best[1][W_], best[4][W_])
+    return end[1], end[0] / max(1, W_)
+
+
 def read_stats(panel):
     """{stat: value} for the stats it can read with confidence off a cropped stats panel."""
     from PIL import Image
@@ -477,7 +503,8 @@ def read_stats(panel):
             if len(words) < 2 or words[-1][1] - words[-1][0] > (y1 - y0) * 6:
                 continue
             img, _, dot = _number_img(g, words[-1][0], words[-1][1], y0, y1)
-            text, cost = _read_number(img, dot)
+            # two readers: one finds the dot by shape, one by matching; a reading with a dot wins, then the closer
+            text, cost = min(_read_number(img, dot), _read_dotted(img), key=lambda r: ("." not in r[0], r[1]))
             if cost <= STAT_MAX_COST and re.fullmatch(r"\d+(\.\d+)?", text):
                 out[name] = float(text)
     return out
@@ -485,7 +512,9 @@ def read_stats(panel):
 
 def stat_gains(prev, vals):
     """What changed since the last check, rounded to the panel's 2 decimals; unchanged stats left out."""
-    return {k: round(v - prev[k], 2) for k, v in vals.items() if k in prev and round(v - prev[k], 2)}
+    # a stat more than halving or growing by half in one go is a misread (of this check or the last): no gain
+    return {k: round(v - prev[k], 2) for k, v in vals.items()
+            if k in prev and round(v - prev[k], 2) and not (prev[k] > 10 and abs(v - prev[k]) > prev[k] * .5)}
 
 
 def record_stats(panel):
@@ -1095,7 +1124,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "1.8.0"          # bump for every release; the tag is "v" + VERSION
+VERSION = "1.8.1"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -2117,6 +2146,7 @@ def selftest():
             "BoneCondition": 0, "Fat": 0, "Total Power": 278.24}
     assert all(want[n] == v for n, v in got.items()) and len(got) >= 8, got
     assert stat_gains({"Fat": 0, "Stamina": 3000.5}, {"Fat": 0, "Stamina": 3022.36, "New": 1}) == {"Stamina": 21.86}
+    assert stat_gains({"Stamina": 302414.11, "Total Power": 280.69}, {"Stamina": 3025.14, "Total Power": 280.42}) == {"Total Power": -0.27}
 
     # gank: the combat marker (muted red band right above the black health bar) at any screen size
     for W_, H_ in ((1920, 1080), (1280, 720)):
