@@ -1596,7 +1596,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "2.4.0"          # bump for every release; the tag is "v" + VERSION
+VERSION = "2.4.1"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -1752,9 +1752,9 @@ def theme_images(k):
 
 
 def stamina_image(bw, bh, pct, pic=None):
-    """The on-screen stamina bar in the game's style: a slanted periwinkle frame with dark edges, a muted
-    green track, a purple fill rising from the bottom and slanted dark dividers every quarter (the one at
-    75% is where sweating starts). pic: the user's picture for the track. RGBA, bw x bh."""
+    """The on-screen stamina bar in the game's style (slanted frame with dark edges, slanted dividers every
+    quarter) in blue: dark track, blue fill rising from the bottom (red under 20%), and a light divider at
+    75% where sweating starts. pic: the user's picture for the track. RGBA, bw x bh."""
     from PIL import Image, ImageDraw
     ss = 3  # drawn big, then shrunk: smooth slants
     W, H = bw * ss, bh * ss
@@ -1768,24 +1768,32 @@ def stamina_image(bw, bh, pct, pic=None):
     o, b = ss, max(2 * ss, round(W * 0.2))  # outline, frame thickness
     top, bot = 0, H - sl - 1
     d.polygon(quad(0, top, W - 1, bot), fill=(23, 29, 34, 255))
-    d.polygon(quad(o, top + o, W - 1 - o, bot - o), fill=(91, 107, 153, 255))
+    d.polygon(quad(o, top + o, W - 1 - o, bot - o), fill=(58, 96, 150, 255))
     ix0, ix1, it, ib = b, W - 1 - b, top + b, bot - b  # the channel inside the frame
     k0 = ix0 / W
     d.polygon(quad(ix0 - o, it - o + sl * k0, ix1 + o, ib + o + sl * k0), fill=(23, 29, 34, 255))
     chan = quad(ix0, it + sl * k0, ix1, ib + sl * k0)
-    d.polygon(chan, fill=(87, 126, 111, 255))
+    d.polygon(chan, fill=(20, 37, 59, 255))
     if pic is not None:
         mask = Image.new("L", (W, H), 0)
         ImageDraw.Draw(mask).polygon(chan, fill=255)
         im.paste(pic.convert("RGB").resize((W, H)), (0, 0), mask)
     span = ib - it
     lvl = ib - span * max(0.0, min(100.0, pct or 0)) / 100  # top of the fill, on the left edge
+    low = bool(pct) and pct < 20
     if pct:
-        d.polygon(quad(ix0, lvl + sl * k0, ix1, ib + sl * k0), fill=(151, 108, 182, 255))
-    for q in (0.0, 0.25, 0.5, 0.75, 1.0):  # dividers, darker than what they cross
+        d.polygon(quad(ix0, lvl + sl * k0, ix1, ib + sl * k0), fill=(217, 83, 79, 255) if low else (60, 140, 215, 255))
+        hx = ix0 + (ix1 - ix0) * 0.35  # lighter strip down the left of the fill
+        d.polygon(quad(ix0, lvl + sl * k0, hx, ib + sl * k0), fill=(232, 138, 135, 255) if low else (111, 179, 230, 255))
+    for q in (0.0, 0.25, 0.5, 0.75, 1.0):  # dividers, darker than what they cross; 75 % = the sweat line
         y = ib - span * q
         y = min(ib - b * 0.4, max(it + b * 0.4, y))
-        col = (90, 64, 108, 255) if pct and y >= lvl else (45, 70, 58, 255)
+        if q == 0.75:
+            col = (223, 243, 255, 255)
+        elif pct and y >= lvl:
+            col = (140, 50, 48, 255) if low else (30, 84, 140, 255)
+        else:
+            col = (10, 20, 34, 255)
         th = max(ss, round(span * 0.018))
         d.polygon(quad(ix0, y - th + sl * k0, ix1, y + th + sl * k0), fill=col)
     return im.resize((bw, bh), Image.LANCZOS)
@@ -2327,7 +2335,7 @@ def run_ui(engine, tray=None):
     preview.pack(side="left")
     pv_txt = tk.Label(prev_row, text="", font=F_B, bg=PANEL, fg=TEXT, justify="left", wraplength=px(COL - 90))
     pv_txt.pack(side="left", padx=(px(14), 0))
-    tk.Label(c, text="Styled like the game's bar. The divider at 75% is where you start sweating.",
+    tk.Label(c, text="The light divider at 75% is where you start sweating. Below 20% the bar turns red.",
              font=F_S, bg=PANEL, fg=MUTED, justify="left", wraplength=px(COL - 34)).pack(anchor="w",
                                                                                    pady=(px(8), 0))
     c = setting(right, "On/off dot", "A small dot over Roblox: green when the auto features are on, red "
