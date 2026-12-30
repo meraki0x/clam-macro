@@ -270,34 +270,6 @@ def _grey_mask(small, v, tol=6):
     return ImageChops.multiply(ImageChops.multiply(near[0], near[1]), near[2]).tobytes()
 
 
-def macro_state(img, f=4):
-    """The in-game training macro's button: "start", "stop", or None if it isn't on screen."""
-    from PIL import Image
-    img = img.convert("RGB")
-    W_, H_ = img.size
-    small = img.resize((W_ // f, H_ // f), Image.NEAREST)
-    sw, sh = small.size
-    sp, full = small.load(), img.load()
-    for n, x0, y0, x1, y1 in _blobs(_grey_mask(small, 52, 5), sw, sh)[:8]:
-        bw, bh = x1 - x0 + 1, y1 - y0 + 1
-        if bw * f < W_ * 0.03 or not 1.8 <= bw / bh <= 3.5 or n < bw * bh * 0.5:
-            continue
-        ring = [(x0 - 2, y) for y in range(y0, y1 + 1)] + [(x1 + 2, y) for y in range(y0, y1 + 1)] + \
-               [(x, y0 - 2) for x in range(x0, x1 + 1)] + [(x, y1 + 2) for x in range(x0, x1 + 1)]
-        ring = [q for q in ring if 0 <= q[0] < sw and 0 <= q[1] < sh]
-        if not ring or sum(max(sp[q]) <= 25 for q in ring) < len(ring) * 0.7:  # sits on the dark panel
-            continue
-        white = [(x, y) for x in range(x0 * f + f, x1 * f) for y in range(y0 * f + f, y1 * f)
-                 if min(full[x, y]) >= 200]
-        if len(white) < 20:
-            continue
-        xs, ys = [q[0] for q in white], [q[1] for q in white]
-        ratio = (max(xs) - min(xs) + 1) / (max(ys) - min(ys) + 1)  # START ~2.9 wide per tall, STOP ~2.4
-        if 1.9 <= ratio <= 3.8:  # (counting letters fails when small text makes S and T touch)
-            return "start" if ratio >= 2.7 else "stop"
-    return None
-
-
 def find_stats_panel(img, f=4):
     """Crop box (left, top, right, bottom) of the stats panel in a Roblox screenshot, or None."""
     from PIL import Image
@@ -611,12 +583,7 @@ def screen_loop(engine, tray=None):
                         log(traceback.format_exc())
                     engine.ui_events.put(("stats", None))
             stats_open = bool(box)
-            state = macro_state(img) if c["gank_alert"] else None
-            if state == "start":
-                engine.gank_hold = False  # "Stop watching" lasts until this macro is stopped in game
-            if state:  # STOP showing = your training macro runs; the panel may close, so keep the last
-                engine.macro_running = state == "stop" and not engine.gank_hold
-            now_fighting = c["gank_alert"] and engine.macro_running and in_combat(img)
+            now_fighting = c["gank_alert"] and in_combat(img)
             if now_fighting and not fighting and time.monotonic() - last_gank >= GANK_COOLDOWN:
                 last_gank = time.monotonic()
                 save_png(img, GANK_PATH)
@@ -676,7 +643,7 @@ DEFAULTS = {"autorun": False, "autoclick": False, "q_click": False, "only_roblox
             "anti_afk": False, "afk_vk": VK_AFK, "afk_name": "]",
             "dot": True, "dot_x": 50, "dot_y": 2, "stat_check": True,
             "menu_vk": VK_F5, "menu_name": "F5", "toggle_vk": VK_F6, "toggle_name": "F6",
-            "gank_alert": True, "gank_discord": False, "webhook_url": "", "discord_id": ""}
+            "gank_alert": False, "gank_discord": False, "webhook_url": "", "discord_id": ""}
 LIMITS = {"afk_vk": (1, 254), "menu_vk": (1, 254), "toggle_vk": (1, 254), "dot_x": (0, 100), "dot_y": (0, 100), "run_hold": (70, 300), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
 
 
@@ -739,8 +706,6 @@ class Engine:
         self.wake = threading.Event()
         self.last_cb = kernel32.GetTickCount()
         self.hook_error = None
-        self.macro_running = False  # the game's training macro, seen by its STOP button (gank alert)
-        self.gank_hold = False      # "Stop watching" pressed: ignore STOP until START shows again
         self.rebuild()
 
     # -- settings
@@ -1130,7 +1095,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "1.7.1"          # bump for every release; the tag is "v" + VERSION
+VERSION = "1.8.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -1675,18 +1640,8 @@ def run_ui(engine, tray=None):
 
     # -- Ganks page
     gp = add_tab("Ganks")
-    setting(gp, "Gank alert", "While your training macro runs (STOP showing), getting put in combat "
-            "takes a screenshot and shows a notification. Roblox must be in front.", "gank_alert")
-    grow = tk.Frame(gp, bg=BG)
-    grow.pack(fill="x", pady=(0, px(8)))
-    gank_state = tk.Label(grow, text="", font=F_S, bg=BG, fg=MUTED)
-    gank_state.pack(side="left")
-    stop_btn = tk.Label(grow, text="Stop watching", font=F_B, bg=PANEL, fg=ACCENT, cursor="hand2",
-                        padx=px(10), pady=px(2))
-
-    def stop_watching(_):
-        engine.gank_hold, engine.macro_running = True, False
-    stop_btn.bind("<Button-1>", stop_watching)
+    setting(gp, "Gank alert", "While on, getting put in combat takes a screenshot and shows a "
+            "notification. Turn it off for normal fights. Roblox must be in front.", "gank_alert")
     c = setting(gp, "Send to Discord", "Posts the screenshot to your server and pings you.",
                 "gank_discord")
 
@@ -1890,13 +1845,6 @@ def run_ui(engine, tray=None):
         else:
             text, mark = "Waiting for Roblox window", "\u25cb"
         update_dot()
-        watching = engine.macro_running and cfg["gank_alert"]
-        gank_state.config(text="\u25cf Watching for ganks: your training macro is running" if engine.macro_running
-                          else "\u25cb Stopped until you stop and restart your training macro" if engine.gank_hold
-                          else "\u25cb Waiting: press START on a training macro in game",
-                          fg=GREEN if watching else MUTED)
-        if watching != bool(stop_btn.winfo_ismapped()):
-            stop_btn.pack(side="right") if watching else stop_btn.pack_forget()
         status.config(text=text, fg=col)
         dot.config(text=mark, fg=col if pulse is None else mix(mix(col, BG, 0.65), col, pulse))
         root.after(40, tick)
@@ -2182,17 +2130,6 @@ def selftest():
     scr = Image.new("RGB", (1920, 1080), (24, 34, 70))
     ImageDraw.Draw(scr).rectangle((0, 100, 1300, 300), fill=(150, 62, 60))  # red wall, no bar
     assert not in_combat(scr)
-    # the training macro's button: four letters = STOP, five = START; no button = None
-    for word, want in ((5, "start"), (4, "stop")):
-        scr = Image.new("RGB", (1920, 1080), (40, 60, 110))
-        d = ImageDraw.Draw(scr)
-        d.rectangle((700, 300, 1300, 800), fill=(5, 3, 2))       # dark panel
-        d.rectangle((1100, 700, 1240, 760), fill=(52, 51, 51))   # button
-        for k in range(word):
-            d.rectangle((1125 + k * 20, 715, 1137 + k * 20, 745), fill=(255, 255, 255))
-        assert macro_state(scr) == want, (word, macro_state(scr))
-    assert macro_state(Image.new("RGB", (1920, 1080), (52, 51, 51))) is None  # a grey wall isn't a button
-
     # Discord: only real webhook links and IDs; the upload carries the ping and the picture
     for bad_url, bad_id in (("https://evil.example/api/webhooks/1/x", ""),
                             ("https://discord.com/api/webhooks/123/abc", "12ab")):
