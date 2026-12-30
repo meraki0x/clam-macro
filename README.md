@@ -17,6 +17,7 @@ Input helper for Roblox combat games (Windows).
 
 Get `ClamMacro.exe` from the [latest release](../../releases/latest) and double-click it. No install needed.
 Windows may say "Windows protected your PC" because the app isn't signed: click **More info → Run anyway**.
+The first time you open it, it asks for an access password. Ask whoever sent you the app for it.
 
 Click the version line at the bottom of the window to update.
 

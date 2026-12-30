@@ -685,7 +685,7 @@ DEFAULTS = {"autorun": False, "autoclick": False, "q_click": False, "only_roblox
             "anti_afk": False, "afk_vk": VK_AFK, "afk_name": "]",
             "dot": True, "dot_x": 50, "dot_y": 2, "stat_check": True,
             "menu_vk": VK_F5, "menu_name": "F5", "toggle_vk": VK_F6, "toggle_name": "F6",
-            "gank_alert": False, "gank_discord": False, "webhook_url": "", "discord_id": ""}
+            "gank_alert": False, "gank_discord": False, "webhook_url": "", "discord_id": "", "unlocked": False}
 LIMITS = {"afk_vk": (1, 254), "menu_vk": (1, 254), "toggle_vk": (1, 254), "dot_x": (0, 100), "dot_y": (0, 100), "run_hold": (70, 300), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
 
 
@@ -1137,7 +1137,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "1.8.2"          # bump for every release; the tag is "v" + VERSION
+VERSION = "1.9.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -1231,6 +1231,59 @@ def mix(a, b, t):
     a, b = int(a[1:], 16), int(b[1:], 16)
     return "#%02x%02x%02x" % tuple(round(((a >> s) & 255) + (((b >> s) & 255) - ((a >> s) & 255)) * t)
                                    for s in (16, 8, 0))
+
+
+# the code is public, so only a hash of the access password is kept here
+PASS_HASH = "2be93929366bbc8feb197c59de2edb21edd88ff06eb8b29b958a7d13a583033c"
+
+
+def password_ok(pw):
+    import hashlib
+    import hmac
+    got = hashlib.pbkdf2_hmac("sha256", pw.encode(), b"clam-macro-gate", 200000).hex()
+    return hmac.compare_digest(got, PASS_HASH)
+
+
+def ask_password():
+    """First-launch gate: True once the right password is typed, False if the window is closed."""
+    import tkinter as tk
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except (AttributeError, OSError):
+        pass
+    root = tk.Tk()
+    root.title("Clam Macro")
+    root.configure(bg=BG, padx=28, pady=24)
+    root.resizable(False, False)
+    try:
+        root.iconbitmap(default=resource("assets/clam.ico"))
+    except tk.TclError:
+        pass
+    ok = []
+    tk.Label(root, text="Clam Macro", font=("Segoe UI Semibold", 16), bg=BG, fg=TEXT).pack(anchor="w")
+    tk.Label(root, text="Enter the access password. You only need it once.",
+             font=("Segoe UI", 10), bg=BG, fg=MUTED).pack(anchor="w", pady=(2, 12))
+    box = tk.Entry(root, show="\u2022", width=32, font=("Segoe UI", 11), bg=PANEL, fg=TEXT,
+                   insertbackground=TEXT, relief="flat", highlightthickness=1,
+                   highlightbackground=BORDER, highlightcolor=ACCENT)
+    box.pack(fill="x", ipady=6)
+    msg = tk.Label(root, text="", font=("Segoe UI", 9), bg=BG, fg=RED)
+    msg.pack(anchor="w", pady=(6, 0))
+
+    def submit(_e=None):
+        if password_ok(box.get()):
+            ok.append(True)
+            root.destroy()
+        else:
+            msg.config(text="Wrong password.")
+            box.delete(0, "end")
+    tk.Button(root, text="Unlock", command=submit, font=("Segoe UI Semibold", 10), bg=ACCENT, fg="#ffffff",
+              activebackground=ACCENT, activeforeground="#ffffff", relief="flat", cursor="hand2",
+              padx=18, pady=6).pack(anchor="e", pady=(10, 0))
+    root.bind("<Return>", submit)
+    root.after(50, lambda: (root.lift(), root.focus_force(), box.focus_set()))
+    root.mainloop()
+    return bool(ok)
 
 
 def run_ui(engine, tray=None):
@@ -2177,6 +2230,7 @@ def selftest():
         ImageDraw.Draw(scr).rectangle((x, 0, x + 30, 60), fill=(152, 64, 62))
     ImageDraw.Draw(scr).rectangle((0, 70, 800, 110), fill=(10, 10, 10))
     assert not in_combat(scr)
+    assert not password_ok("") and not password_ok("password")
     # Discord: only real webhook links and IDs; the upload carries the ping and the picture
     for bad_url, bad_id in (("https://evil.example/api/webhooks/1/x", ""),
                             ("https://discord.com/api/webhooks/123/abc", "12ab")):
@@ -2261,7 +2315,13 @@ def main():
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ClamMacro")
     except (AttributeError, OSError):
         pass
-    engine = Engine()
+    cfg = load_cfg()
+    if not cfg["unlocked"]:
+        if not ask_password():
+            return
+        cfg["unlocked"] = True
+        save_cfg(cfg)
+    engine = Engine(cfg)
     tray = Tray(engine, resource("assets/clam.ico"))
     engine.on_toggle = tray.update
     started = threading.Event()
