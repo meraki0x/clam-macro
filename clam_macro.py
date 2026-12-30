@@ -582,6 +582,7 @@ def in_combat(img, full=None):
             y += 1
         # the tag is one solid brush stroke; striped red scenery (awnings) only has short pieces
         if y - top >= band and any(d >= 0.25 for d in dark[y:y + gap]) and \
+                not any(d >= 0.25 for d in dark[max(0, top - gap):top]) and \
                 max(solid(r) for r in range(top, y)) >= w * 0.15:
             return True
     return False
@@ -786,25 +787,66 @@ def hud_box(W_, H_):
     return 0, 0, int(W_ * 0.45), int(H_ * 0.35)
 
 
+_stam_row = [None]  # the bar's row (fraction of the HUD crop's height) from the last good read
+
+
+def _bar_split(px_row):
+    """Along one row of the bar: (fill, empty) lengths. Starts at the fill's blue left end, runs over any
+    colour (blue fading to pink/red), then over the grey empty part, and stops at the black edge."""
+    n = len(px_row)
+    x = next((i for i, (r, g, b) in enumerate(px_row) if b > 200 and r < 120 and 70 < g < 215), None)
+    if x is None:
+        return 0, 0
+    fill = empty = 0
+    while x < n:
+        r, g, b = px_row[x]
+        if max(r, g, b) - min(r, g, b) <= 14 and 50 <= r <= 105:
+            empty += 1
+        elif max(r, g, b) > 110 and not empty:  # any colour before the grey starts is fill
+            fill += 1
+        elif max(r, g, b) < 45:  # the black edge
+            break
+        elif fill + empty > 6 and x + 1 < n and max(px_row[x + 1]) < 45:
+            break
+        x += 1
+    return fill, empty
+
+
 def read_stamina(hud):
-    """Stamina % from the blue bar in a crop of the top-left HUD (see hud_box); None if no bar.
-    Very low stamina makes the game flash the fill red: that counts as fill too."""
+    """Stamina % from the stamina bar in a crop of the top-left HUD (see hud_box); None if no bar.
+    The fill starts blue at the left and can fade through pink to red; the empty part is grey.
+    Very low stamina flashes the whole bar red: that reads as 0."""
     from PIL import Image
     hud = hud.convert("RGB")
     w_, h_ = hud.size
     rows = lambda m: [v * w_ / 255 for v in m.resize((1, h_), Image.BOX).tobytes()]  # noqa: E731
-    blue = rows(_rgb_mask(hud, (20, 80, 225), (100, 200, 255)))
-    grey = rows(_rgb_mask(hud, (58, 58, 58), (76, 76, 76)))  # the empty part of the bar
+    blue = rows(_rgb_mask(hud, (20, 80, 225), (110, 210, 255)))  # the fill's left end
+    grey = rows(_rgb_mask(hud, (55, 55, 55), (100, 100, 100)))  # the empty part (seen at 66 and at 89)
+    if _stam_row[0] is not None:  # the whole bar flashing red where it was last seen: next to nothing left
+        y0 = round(_stam_row[0] * h_)
+        red = rows(_rgb_mask(hud, (140, 40, 40), (255, 120, 120)))  # bright or mid-fade flash
+        near_ = range(max(0, y0 - 2), min(h_, y0 + 3))
+        # flash = red right across, with none of the blue start or the grey empty part showing
+        if any(red[y] > w_ * .3 and blue[y] < 1 and grey[y] < w_ * .05 for y in near_):
+            return 0
     best = max(range(h_), key=lambda y: blue[y] + grey[y] if blue[y] >= 1 or grey[y] > w_ * .3 else 0)
-    if blue[best] < 1:  # no blue: the fill may be flashing red (only looked for on the bar's own rows)
-        red = rows(_rgb_mask(hud, (150, 20, 20), (255, 110, 110)))
-        blue = [r if g > w_ * .3 else 0 for r, g in zip(red, grey)]
-    tot = blue[best] + grey[best]
-    if tot < w_ * .2:
+    if blue[best] < 1:
+        if grey[best] <= w_ * .2:
+            return None
+        _stam_row[0] = best / h_
+        return 0  # all grey: empty
+    W = hud.width
+    data = hud.load()
+    fracs = []
+    for y in range(max(0, best - 3), min(h_, best + 4)):
+        f, e = _bar_split([data[x, y] for x in range(W)])
+        if f + e > w_ * .2:
+            fracs.append(f / (f + e))
+    if not fracs:
         return None
-    near = sorted(blue[y] / (blue[y] + grey[y]) for y in range(max(0, best - 3), min(h_, best + 4))
-                  if blue[y] + grey[y] > tot * .8)
-    return round(100 * near[len(near) // 2])
+    fracs.sort()
+    _stam_row[0] = best / h_
+    return round(100 * fracs[len(fracs) // 2])
 
 
 def hotbar_loop(engine):
@@ -1554,7 +1596,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "2.3.4"          # bump for every release; the tag is "v" + VERSION
+VERSION = "2.3.5"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -3279,11 +3321,20 @@ def selftest():
         d.rectangle((round(40 * k), round(220 * k), round(500 * k), round(236 * k)), fill=(60, 140, 245))
         d.rectangle((round(500 * k), round(220 * k), round(615 * k), round(236 * k)), fill=(66, 66, 66))
         assert abs(read_stamina(scr.crop(hud_box(W_, H_))) - 80) <= 1, read_stamina(scr.crop(hud_box(W_, H_)))
-        # very low: the game flashes the fill red (a red health bar above must not count)
-        d.rectangle((round(40 * k), round(180 * k), round(600 * k), round(196 * k)), fill=(220, 40, 40))
-        d.rectangle((round(40 * k), round(220 * k), round(80 * k), round(236 * k)), fill=(215, 50, 50))
-        d.rectangle((round(80 * k), round(220 * k), round(615 * k), round(236 * k)), fill=(66, 66, 66))
-        assert abs(read_stamina(scr.crop(hud_box(W_, H_))) - 7) <= 1, read_stamina(scr.crop(hud_box(W_, H_)))
+        d.rectangle((round(40 * k), round(220 * k), round(150 * k), round(236 * k)), fill=(60, 140, 245))
+        d.rectangle((round(150 * k), round(220 * k), round(615 * k), round(236 * k)), fill=(89, 89, 89))  # lighter grey
+        assert abs(read_stamina(scr.crop(hud_box(W_, H_))) - 19) <= 1, read_stamina(scr.crop(hud_box(W_, H_)))
+        # the fill can fade from blue through pink to red
+        for x in range(round(40 * k), round(500 * k)):
+            t = (x - 40 * k) / (460 * k)
+            d.line((x, round(220 * k), x, round(236 * k)), fill=(round(80 + 165 * t), round(170 - 80 * t),
+                                                                 round(240 - 145 * t)))
+        d.rectangle((round(500 * k), round(220 * k), round(615 * k), round(236 * k)), fill=(89, 89, 89))
+        assert abs(read_stamina(scr.crop(hud_box(W_, H_))) - 80) <= 1, read_stamina(scr.crop(hud_box(W_, H_)))
+        assert read_stamina(scr.crop(hud_box(W_, H_))) == 80  # mostly red but not a flash (row now known)
+        # very low: the game flashes the whole bar red
+        d.rectangle((round(40 * k), round(220 * k), round(615 * k), round(236 * k)), fill=(252, 71, 72))
+        assert read_stamina(scr.crop(hud_box(W_, H_))) == 0
     assert find_hotbar(Image.new("RGB", (1920, 1080), (36, 36, 36))) == []  # a grey wall isn't a hotbar
     # numbers: empty slots are hidden, so they skip, but always go up left to right
     near = lambda d: {x: (0.0 if x == d else 0.3) for x in DIGITS}  # noqa: E731
