@@ -1596,7 +1596,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "2.3.5"          # bump for every release; the tag is "v" + VERSION
+VERSION = "2.4.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -1749,6 +1749,46 @@ def theme_images(k):
         for pos in ("tl", "tr", "bl", "br"):
             out[f"corner_{name}_{pos}"] = corner(12 * k, color, pos)
     return out
+
+
+def stamina_image(bw, bh, pct, pic=None):
+    """The on-screen stamina bar in the game's style: a slanted periwinkle frame with dark edges, a muted
+    green track, a purple fill rising from the bottom and slanted dark dividers every quarter (the one at
+    75% is where sweating starts). pic: the user's picture for the track. RGBA, bw x bh."""
+    from PIL import Image, ImageDraw
+    ss = 3  # drawn big, then shrunk: smooth slants
+    W, H = bw * ss, bh * ss
+    sl = W * 0.45  # how far the right side sits lower than the left
+
+    def quad(x0, y0, x1, y1):  # a slanted box: left edge x0, right edge x1, top y0, bottom y1 (on the left)
+        k = (x1 - x0) / W
+        return [(x0, y0), (x1, y0 + sl * k), (x1, y1 + sl * k), (x0, y1)]
+    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    o, b = ss, max(2 * ss, round(W * 0.2))  # outline, frame thickness
+    top, bot = 0, H - sl - 1
+    d.polygon(quad(0, top, W - 1, bot), fill=(23, 29, 34, 255))
+    d.polygon(quad(o, top + o, W - 1 - o, bot - o), fill=(91, 107, 153, 255))
+    ix0, ix1, it, ib = b, W - 1 - b, top + b, bot - b  # the channel inside the frame
+    k0 = ix0 / W
+    d.polygon(quad(ix0 - o, it - o + sl * k0, ix1 + o, ib + o + sl * k0), fill=(23, 29, 34, 255))
+    chan = quad(ix0, it + sl * k0, ix1, ib + sl * k0)
+    d.polygon(chan, fill=(87, 126, 111, 255))
+    if pic is not None:
+        mask = Image.new("L", (W, H), 0)
+        ImageDraw.Draw(mask).polygon(chan, fill=255)
+        im.paste(pic.convert("RGB").resize((W, H)), (0, 0), mask)
+    span = ib - it
+    lvl = ib - span * max(0.0, min(100.0, pct or 0)) / 100  # top of the fill, on the left edge
+    if pct:
+        d.polygon(quad(ix0, lvl + sl * k0, ix1, ib + sl * k0), fill=(151, 108, 182, 255))
+    for q in (0.0, 0.25, 0.5, 0.75, 1.0):  # dividers, darker than what they cross
+        y = ib - span * q
+        y = min(ib - b * 0.4, max(it + b * 0.4, y))
+        col = (90, 64, 108, 255) if pct and y >= lvl else (45, 70, 58, 255)
+        th = max(ss, round(span * 0.018))
+        d.polygon(quad(ix0, y - th + sl * k0, ix1, y + th + sl * k0), fill=col)
+    return im.resize((bw, bh), Image.LANCZOS)
 
 
 UI_BG = os.path.join(APP_DIR, "ui_bg.png")      # the user's own pictures, copied here
@@ -2287,7 +2327,7 @@ def run_ui(engine, tray=None):
     preview.pack(side="left")
     pv_txt = tk.Label(prev_row, text="", font=F_B, bg=PANEL, fg=TEXT, justify="left", wraplength=px(COL - 90))
     pv_txt.pack(side="left", padx=(px(14), 0))
-    tk.Label(c, text="The light mark at 75% is where you start sweating. Below 20% the bar turns red.",
+    tk.Label(c, text="Styled like the game's bar. The divider at 75% is where you start sweating.",
              font=F_S, bg=PANEL, fg=MUTED, justify="left", wraplength=px(COL - 34)).pack(anchor="w",
                                                                                    pady=(px(8), 0))
     c = setting(right, "On/off dot", "A small dot over Roblox: green when the auto features are on, red "
@@ -2686,29 +2726,15 @@ def run_ui(engine, tray=None):
             return None
         if (bw, bh) not in stam_pics:
             try:
-                stam_pics[(bw, bh)] = ImageTk.PhotoImage(cover(STAM_BG, bw, bh))
+                stam_pics[(bw, bh)] = cover(STAM_BG, bw * 3, bh * 3)
             except (OSError, ValueError):
                 return None
         return stam_pics[(bw, bh)]
 
     def draw_stam_bar(cv, x, y, bw, bh, pct):
-        """The vertical bar: frame, fill from the bottom, quarter ticks and the sweat mark at 75%."""
-        cv.create_rectangle(x - 2, y - 2, x + bw + 2, y + bh + 2, fill="#000000", outline="")
-        cv.create_rectangle(x, y, x + bw, y + bh, fill="#14253b", outline="")
-        pic = stam_pic(bw, bh)
-        if pic:
-            cv.create_image(x, y, image=pic, anchor="nw")
-        if pct:
-            fy = y + bh * (1 - pct / 100)
-            low = pct < 20
-            cv.create_rectangle(x, fy, x + bw, y + bh, fill="#d9534f" if low else "#3c8cd7", outline="")
-            cv.create_rectangle(x, fy, x + max(1, bw // 3), y + bh, fill="#e88a87" if low else "#6fb3e6",
-                                outline="")
-        for q in (0.25, 0.5):
-            qy = y + bh * q
-            cv.create_line(x, qy, x + bw, qy, fill="#0a1626")
-        sy = y + bh * 0.25  # 75 % full
-        cv.create_rectangle(x - 3, sy - 1, x + bw + 3, sy + 1, fill="#dff3ff", outline="")
+        img = ImageTk.PhotoImage(stamina_image(bw, bh, pct, stam_pic(bw, bh)))
+        cv.stam_img = img  # Tk forgets images Python lets go of (one per canvas: preview and overlay)
+        cv.create_image(x, y, image=img, anchor="nw")
 
     stam_shown = [None]  # what the bar shows: eases toward the real value instead of jumping
 
