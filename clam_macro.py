@@ -241,16 +241,9 @@ def _grey(p, v, tol=6):
     return abs(p[0] - v) <= tol and abs(p[1] - v) <= tol and abs(p[2] - v) <= tol
 
 
-def find_stats_panel(img, f=4):
-    """Crop box (left, top, right, bottom) of the stats panel in a Roblox screenshot, or None."""
-    from PIL import Image, ImageChops
-    img = img.convert("RGB")
-    W_, H_ = img.size
-    small = img.resize((W_ // f, H_ // f), Image.NEAREST)  # nearest keeps the flat colours exact
-    sw, sh = small.size
-    near = [ch.point(lambda v: 255 if abs(v - STAT_FILL) <= 6 else 0) for ch in small.split()]
-    mask = bytearray(ImageChops.multiply(ImageChops.multiply(near[0], near[1]), near[2]).tobytes())
-    best = None  # biggest patch of panel grey: (count, x0, y0, x1, y1)
+def _blobs(mask, sw, sh):
+    """Connected patches of 255 in a mask (bytes, one per pixel): [(count, x0, y0, x1, y1)], biggest first."""
+    mask, out = bytearray(mask), []
     for start in range(sw * sh):
         if mask[start] != 255:
             continue
@@ -265,11 +258,55 @@ def find_stats_panel(img, f=4):
                 if 0 <= j < sw * sh and mask[j] == 255:
                     mask[j] = 1
                     stack.append(j)
-        if not best or n > best[0]:
-            best = (n, x0, y0, x1, y1)
-    if not best:
+        out.append((n, x0, y0, x1, y1))
+    return sorted(out, reverse=True)
+
+
+def _grey_mask(small, v, tol=6):
+    from PIL import ImageChops
+    near = [ch.point(lambda c: 255 if abs(c - v) <= tol else 0) for ch in small.split()]
+    return ImageChops.multiply(ImageChops.multiply(near[0], near[1]), near[2]).tobytes()
+
+
+def macro_state(img, f=4):
+    """The in-game training macro's button: "start", "stop", or None if it isn't on screen."""
+    from PIL import Image
+    img = img.convert("RGB")
+    W_, H_ = img.size
+    small = img.resize((W_ // f, H_ // f), Image.NEAREST)
+    sw, sh = small.size
+    sp, full = small.load(), img.load()
+    for n, x0, y0, x1, y1 in _blobs(_grey_mask(small, 52, 5), sw, sh)[:8]:
+        bw, bh = x1 - x0 + 1, y1 - y0 + 1
+        if bw * f < W_ * 0.03 or not 1.8 <= bw / bh <= 3.5 or n < bw * bh * 0.5:
+            continue
+        ring = [(x0 - 2, y) for y in range(y0, y1 + 1)] + [(x1 + 2, y) for y in range(y0, y1 + 1)] + \
+               [(x, y0 - 2) for x in range(x0, x1 + 1)] + [(x, y1 + 2) for x in range(x0, x1 + 1)]
+        ring = [q for q in ring if 0 <= q[0] < sw and 0 <= q[1] < sh]
+        if not ring or sum(max(sp[q]) <= 25 for q in ring) < len(ring) * 0.7:  # sits on the dark panel
+            continue
+        white = [(x, y) for x in range(x0 * f + f, x1 * f) for y in range(y0 * f + f, y1 * f)
+                 if min(full[x, y]) >= 200]
+        if len(white) < 20:
+            continue
+        xs, ys = [q[0] for q in white], [q[1] for q in white]
+        ratio = (max(xs) - min(xs) + 1) / (max(ys) - min(ys) + 1)  # START ~2.9 wide per tall, STOP ~2.4
+        if 1.9 <= ratio <= 3.8:  # (counting letters fails when small text makes S and T touch)
+            return "start" if ratio >= 2.7 else "stop"
+    return None
+
+
+def find_stats_panel(img, f=4):
+    """Crop box (left, top, right, bottom) of the stats panel in a Roblox screenshot, or None."""
+    from PIL import Image
+    img = img.convert("RGB")
+    W_, H_ = img.size
+    small = img.resize((W_ // f, H_ // f), Image.NEAREST)  # nearest keeps the flat colours exact
+    sw, sh = small.size
+    blobs = _blobs(_grey_mask(small, STAT_FILL), sw, sh)  # biggest patch of panel grey
+    if not blobs:
         return None
-    n, x0, y0, x1, y1 = best
+    n, x0, y0, x1, y1 = blobs[0]
     bw, bh = x1 - x0 + 1, y1 - y0 + 1
     if bw * f < W_ * 0.08 or not 1.0 <= bh / bw <= 1.5 or n < bw * bh * 0.6:
         return None
@@ -369,7 +406,10 @@ def screen_loop(engine, tray=None):
                     save_png(img.crop(box), STATS_PATH)
                     engine.ui_events.put(("stats", None))
             stats_open = bool(box)
-            now_fighting = c["gank_alert"] and in_combat(img)
+            state = macro_state(img) if c["gank_alert"] else None
+            if state:  # STOP showing = your training macro runs; the panel may close, so keep the last
+                engine.macro_running = state == "stop"
+            now_fighting = c["gank_alert"] and engine.macro_running and in_combat(img)
             if now_fighting and not fighting and time.monotonic() - last_gank >= GANK_COOLDOWN:
                 last_gank = time.monotonic()
                 save_png(img, GANK_PATH)
@@ -492,6 +532,7 @@ class Engine:
         self.wake = threading.Event()
         self.last_cb = kernel32.GetTickCount()
         self.hook_error = None
+        self.macro_running = False  # the game's training macro, seen by its STOP button (gank alert)
         self.rebuild()
 
     # -- settings
@@ -881,7 +922,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "1.5.0"          # bump for every release; the tag is "v" + VERSION
+VERSION = "1.6.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -1397,8 +1438,10 @@ def run_ui(engine, tray=None):
 
     # -- Ganks page
     gp = add_tab("Ganks")
-    setting(gp, "Gank alert", "When you're put in combat (Roblox in front), it takes a screenshot "
-            "and shows a notification.", "gank_alert")
+    setting(gp, "Gank alert", "While your training macro runs (STOP showing), getting put in combat "
+            "takes a screenshot and shows a notification. Roblox must be in front.", "gank_alert")
+    gank_state = tk.Label(gp, text="", font=F_S, bg=BG, fg=MUTED)
+    gank_state.pack(anchor="w", pady=(0, px(8)))
     c = setting(gp, "Send to Discord", "Posts the screenshot to your server and pings you.",
                 "gank_discord")
 
@@ -1601,6 +1644,9 @@ def run_ui(engine, tray=None):
         else:
             text, mark = "Waiting for Roblox window", "\u25cb"
         update_dot()
+        gank_state.config(text="\u25cf Watching for ganks: your training macro is running" if engine.macro_running
+                          else "\u25cb Waiting: press START on a training macro in game",
+                          fg=GREEN if engine.macro_running and cfg["gank_alert"] else MUTED)
         status.config(text=text, fg=col)
         dot.config(text=mark, fg=col if pulse is None else mix(mix(col, BG, 0.65), col, pulse))
         root.after(40, tick)
@@ -1869,6 +1915,17 @@ def selftest():
     scr = Image.new("RGB", (1920, 1080), (24, 34, 70))
     ImageDraw.Draw(scr).rectangle((0, 100, 1300, 300), fill=(150, 62, 60))  # red wall, no bar
     assert not in_combat(scr)
+    # the training macro's button: four letters = STOP, five = START; no button = None
+    for word, want in ((5, "start"), (4, "stop")):
+        scr = Image.new("RGB", (1920, 1080), (40, 60, 110))
+        d = ImageDraw.Draw(scr)
+        d.rectangle((700, 300, 1300, 800), fill=(5, 3, 2))       # dark panel
+        d.rectangle((1100, 700, 1240, 760), fill=(52, 51, 51))   # button
+        for k in range(word):
+            d.rectangle((1125 + k * 20, 715, 1137 + k * 20, 745), fill=(255, 255, 255))
+        assert macro_state(scr) == want, (word, macro_state(scr))
+    assert macro_state(Image.new("RGB", (1920, 1080), (52, 51, 51))) is None  # a grey wall isn't a button
+
     # Discord: only real webhook links and IDs; the upload carries the ping and the picture
     for bad_url, bad_id in (("https://evil.example/api/webhooks/1/x", ""),
                             ("https://discord.com/api/webhooks/123/abc", "12ab")):
