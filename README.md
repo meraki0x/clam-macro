@@ -7,7 +7,7 @@ Input helper for Roblox combat games (Windows).
 - **Hold dash:** hold Q to press Q over and over.
 - **Keybinds:** fire ability slots 1-0 from any key or mouse side button.
 - **Skills:** Clam Macro finds your hotbar and lists your slots by name (names are checked against the Mighty Omega move list in `assets/skills.json`). Switch slots off so their key does nothing, skip skills that are on cooldown, and go back to your style slot after a skill (after your click, or straight away with Auto use, which clicks for you). Set which key your style is on and both wait times.
-- **Stamina bar:** your stamina as a bar you can drag anywhere on the game, with a mark at 75% where sweating starts and the number underneath. It slides smoothly as you drain and regain.
+- **Stamina bar:** your stamina as a bar you can drag anywhere on the game, with a mark at 75% where sweating starts and the number underneath. It slides smoothly as you drain and regain. Drag its corner to resize it, and set it to show only in combat or only in shift lock.
 - **Look:** themes (Clam, Dark, Ice, Fire, Sakura) and your own pictures behind the side menu and inside the stamina bar.
 - **Anti-AFK:** stops the 20-minute idle kick with one tap every 14 idle minutes. If you are tabbed out it waits for a pause in your typing, flicks Roblox up for a split second, and puts your window back.
 - **On/off dot:** a small dot over Roblox, green when the auto features are on and red when F6 has them off. Place it with two sliders in the On screen tab.

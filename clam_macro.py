@@ -550,10 +550,11 @@ def _rgb_mask(img, lo, hi):
     return ImageChops.multiply(ImageChops.multiply(ch[0], ch[1]), ch[2])
 
 
-def in_combat(img):
-    """True if the HUD shows the combat marker: a wide band of muted red right above the black health bar."""
+def in_combat(img, full=None):
+    """True if the HUD shows the combat marker: a wide band of muted red right above the black health bar.
+    img is the whole Roblox window, or just its top-left (combat_box) with full = the window's size."""
     from PIL import Image
-    W_, H_ = img.size
+    W_, H_ = full or img.size
     hud = img.convert("RGB").crop((0, 0, int(W_ * 0.7), int(H_ * 0.45))).reduce(2)
     mask = lambda lo, hi: _rgb_mask(hud, lo, hi)  # noqa: E731
 
@@ -768,6 +769,19 @@ def number_slots(costs):
     return [DIGITS[v] for v in reversed(out)]
 
 
+def combat_box(W_, H_):
+    return 0, 0, int(W_ * 0.7), int(H_ * 0.45)
+
+
+def cursor_locked(rect):
+    """True if the mouse is held in the middle of the Roblox window: shift lock (or first person)."""
+    p = w.POINT()
+    if not (rect and user32.GetCursorPos(ctypes.byref(p))):
+        return False
+    L, T, W_, H_ = rect
+    return abs(p.x - (L + W_ / 2)) <= 4 and abs(p.y - (T + H_ / 2)) <= 4
+
+
 def hud_box(W_, H_):
     return 0, 0, int(W_ * 0.45), int(H_ * 0.35)
 
@@ -792,7 +806,7 @@ def read_stamina(hud):
 def hotbar_loop(engine):
     """While Roblox is in front: find the slots, read their names, watch cooldowns and stamina."""
     from PIL import ImageGrab
-    boxes, find_at, stam_at = [], 0.0, 0.0
+    boxes, find_at, stam_at, fight_at = [], 0.0, 0.0, 0.0
     while True:
         c = engine.cfg
         busy = (c["style_return"] or c["skip_cd"] or c["slots_off"] or c["stamina_bar"])
@@ -825,6 +839,10 @@ def hotbar_loop(engine):
                 stam_at = now
                 hb = hud_box(Wc, Hc)
                 engine.stamina = read_stamina(ImageGrab.grab((L + hb[0], T + hb[1], L + hb[2], T + hb[3])))
+            if c["stamina_bar"] and c["stam_combat"] and now - fight_at > 0.5:
+                fight_at = now
+                cb = combat_box(Wc, Hc)
+                engine.fighting = in_combat(ImageGrab.grab((L + cb[0], T + cb[1], L + cb[2], T + cb[3])), (Wc, Hc))
         except Exception:
             log(traceback.format_exc())
             time.sleep(1)
@@ -973,7 +991,7 @@ DEFAULTS = {"autorun": False, "autoclick": False, "q_click": False, "only_roblox
             "gank_alert": False, "gank_discord": False, "webhook_url": "", "discord_id": "", "unlocked": False,
             "style_return": False, "auto_use": False, "skip_cd": False, "style_slot": "1",
             "use_delay": 40, "return_delay": 90, "slots_off": [], "theme": "Clam", "ui_bg": False, "stam_bg": False,
-            "stamina_bar": False, "stam_num": True, "stam_lock": False, "stam_x": 58, "stam_y": 38,
+            "stamina_bar": False, "stam_num": True, "stam_lock": False, "stam_combat": False, "stam_shiftlock": False, "stam_x": 58, "stam_y": 38,
             "stam_w": 14, "stam_h": 150}
 LIMITS = {"use_delay": (0, 300), "return_delay": (20, 600), "stam_x": (0, 100), "stam_y": (0, 100),
           "stam_w": (6, 60), "stam_h": (60, 400), "afk_vk": (1, 254), "menu_vk": (1, 254), "toggle_vk": (1, 254), "dot_x": (0, 100), "dot_y": (0, 100), "run_hold": (70, 300), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
@@ -1043,6 +1061,7 @@ class Engine:
         self.slots = {}                  # digit -> {"box", "state", "name"}, from hotbar_loop
         self.slot_digits = []            # digit of each slot box, left to right (None = unknown)
         self.stamina = None              # % read off the HUD, None = no bar seen
+        self.fighting = False            # the HUD's combat tag is up (read only for "stamina bar in combat")
         self.slot_press = 0              # counts slot presses, so an old timer can't act on a new one
         self.await_use = None            # slot_press waiting for your click (auto use off)
         self.slot_keys = set()           # sources of slot keys down now (auto-repeat) ...
@@ -1519,7 +1538,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "2.2.0"          # bump for every release; the tag is "v" + VERSION
+VERSION = "2.3.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -1934,6 +1953,8 @@ def run_ui(engine, tray=None):
         toggle_row(c, title_, desc, key, first=True)
         return c
 
+    slider_sync = {}  # key -> redraw a slider after cfg[key] changed elsewhere
+
     def slider(parent, label, unit, key, on_change=None):
         lo, hi = LIMITS[key]
         row = tk.Frame(parent, bg=PANEL)
@@ -1973,6 +1994,12 @@ def run_ui(engine, tray=None):
         cv.bind("<Button-1>", lambda e: drag(e, True))
         cv.bind("<B1-Motion>", drag)
         cv.bind("<ButtonRelease-1>", lambda e: engine.save())
+
+        def sync():
+            shown[0] = float(cfg[key])
+            val.config(text=f"{cfg[key]} {unit}")
+            draw()
+        slider_sync[key] = sync
         draw()
 
     def dropdown(parent, title_):
@@ -2186,7 +2213,7 @@ def run_ui(engine, tray=None):
     op = add_tab("On screen", "\u25ce", "STAMINA \u00b7 DOT")
     left, right = columns(op)
     c = card(left)
-    toggle_row(c, "Stamina bar", "Your stamina next to you. Drag it wherever you want it.", "stamina_bar",
+    toggle_row(c, "Stamina bar", "Your stamina next to you. Drag it wherever you want; drag its corner to resize.", "stamina_bar",
                first=True)
     toggle_row(c, "Show the number", "Percent, under the bar.", "stam_num")
     toggle_row(c, "Lock in place", "Clicks go straight through it to the game.", "stam_lock")
@@ -2207,6 +2234,11 @@ def run_ui(engine, tray=None):
                 "when they're off. It can't be clicked.", "dot")
     slider(c, "Left to right", "%", "dot_x")
     slider(c, "Top to bottom", "%", "dot_y")
+    c = card(right)
+    tk.Label(c, text="Stamina bar shows", font=F_H, bg=PANEL, fg=TEXT).pack(anchor="w", pady=(0, px(8)))
+    toggle_row(c, "Only in combat", "Shows while the combat tag is up under your name.", "stam_combat", first=True)
+    toggle_row(c, "Only in shift lock", "Shows while your mouse is locked in the middle (shift lock or "
+               "first person).", "stam_shiftlock")
 
     # -- Stat check page
     stp = add_tab("Stat check", "\u2261", "YOUR GAINS")
@@ -2629,9 +2661,17 @@ def run_ui(engine, tray=None):
             stam_shown[0] = real if abs(d) < 0.15 else stam_shown[0] + d * 0.22
         return stam_shown[0]
 
+    def stam_wanted(rect):
+        """Shown, unless "only in combat" / "only in shift lock" say no (with the menu open it always shows,
+        so it can be placed)."""
+        if user32.GetForegroundWindow() in (mine(), stam_hwnd) or dragging[0] or resizing[0]:
+            return True
+        return ((not cfg["stam_combat"] or engine.fighting)
+                and (not cfg["stam_shiftlock"] or cursor_locked(rect)))
+
     def update_stam(rect):
         pct = eased_stamina()
-        if not (rect and cfg["stamina_bar"] and pct is not None):
+        if not (rect and cfg["stamina_bar"] and pct is not None and stam_wanted(rect)):
             if stam_state[0]:
                 stamwin.withdraw()
                 stam_state[0] = None
@@ -2641,6 +2681,8 @@ def run_ui(engine, tray=None):
         ww, wh = bw + px(12), bh + px(12) + (px(22 * k_) if cfg["stam_num"] else 0)
         if dragging[0]:
             x, y = stam_state[0][0], stam_state[0][1]
+        elif resizing[0]:
+            x, y = resizing[0][4:6]  # the top-left stays put while the corner is dragged
         else:
             x = rect[0] + round((rect[2] - ww) * cfg["stam_x"] / 100)
             y = rect[1] + round((rect[3] - wh) * cfg["stam_y"] / 100)
@@ -2657,6 +2699,10 @@ def run_ui(engine, tray=None):
         scv.config(cursor="" if cfg["stam_lock"] else "fleur")
         scv.delete("all")
         draw_stam_bar(scv, px(6), px(6), bw, bh, pct)
+        if not cfg["stam_lock"]:  # resize grip: drag the bottom-right corner
+            gx, gy = px(6) + bw + px(4), px(6) + bh + px(4)
+            for i in (3, 6, 9):
+                scv.create_line(gx - px(i), gy, gx, gy - px(i), fill="#dff3ff")
         if cfg["stam_num"]:
             ty = px(6) + bh + px(13 * k_)
             fnt = (F + " Semibold", max(7, round(10 * k_)))
@@ -2664,22 +2710,35 @@ def run_ui(engine, tray=None):
             scv.create_text(ww // 2, ty, text=str(round(pct)), font=fnt, fill="#ffffff")
         stam_state[0] = state
 
-    dragging, grab_off = [False], [0, 0]
+    dragging, grab_off, resizing = [False], [0, 0], [None]
 
     def stam_press(e):
         if cfg["stam_lock"] or not stam_state[0]:
+            return
+        gx, gy = px(6) + px(cfg["stam_w"]) + px(4), px(6) + px(cfg["stam_h"]) + px(4)
+        if abs(e.x - gx) <= px(12) and abs(e.y - gy) <= px(12):
+            resizing[0] = (e.x_root, e.y_root, cfg["stam_w"], cfg["stam_h"]) + tuple(stam_state[0][:2])
             return
         dragging[0] = True
         grab_off[:] = [e.x_root - stam_state[0][0], e.y_root - stam_state[0][1]]
 
     def stam_move(e):
+        if resizing[0]:
+            x0, y0, w0, h0 = resizing[0][:4]
+            for key, v in (("stam_w", w0 + (e.x_root - x0) / S), ("stam_h", h0 + (e.y_root - y0) / S)):
+                lo, hi = LIMITS[key]
+                cfg[key] = min(hi, max(lo, round(v)))
+                slider_sync[key]()
+            return  # update_stam redraws it at the new size on the next tick
         if dragging[0] and stam_state[0]:
             x, y = e.x_root - grab_off[0], e.y_root - grab_off[1]
             stam_state[0] = (x, y) + stam_state[0][2:]
             stamwin.geometry(f"+{x}+{y}")
 
     def stam_release(_):
-        if not dragging[0]:
+        if resizing[0]:  # keep the top-left where it is: save the spot for the new size too
+            resizing[0] = None
+        elif not dragging[0]:
             return
         dragging[0] = False
         rect = client_rect(find_roblox())
@@ -2689,6 +2748,12 @@ def run_ui(engine, tray=None):
             cfg["stam_y"] = min(100, max(0, round((y - rect[1]) * 100 / max(1, rect[3] - wh))))
             engine.save()
         stam_state[0] = None  # redraw at the saved spot
+    def stam_hover(e):
+        if cfg["stam_lock"]:
+            return
+        gx, gy = px(6) + px(cfg["stam_w"]) + px(4), px(6) + px(cfg["stam_h"]) + px(4)
+        scv.config(cursor="size_nw_se" if abs(e.x - gx) <= px(12) and abs(e.y - gy) <= px(12) else "fleur")
+    scv.bind("<Motion>", stam_hover)
     scv.bind("<ButtonPress-1>", stam_press)
     scv.bind("<B1-Motion>", stam_move)
     scv.bind("<ButtonRelease-1>", stam_release)
@@ -3297,6 +3362,7 @@ def selftest():
         assert not in_combat(scr), W_
         d.rectangle((round(30 * k), round(15 * k), round(500 * k), round(66 * k)), fill=(152, 64, 62))
         assert in_combat(scr), W_
+        assert in_combat(scr.crop(combat_box(W_, H_)), (W_, H_)), W_  # just the top-left, as the stamina bar reads it
     scr = Image.new("RGB", (1920, 1080), (24, 34, 70))
     ImageDraw.Draw(scr).rectangle((0, 100, 1300, 300), fill=(150, 62, 60))  # red wall, no bar
     assert not in_combat(scr)
