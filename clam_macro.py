@@ -827,8 +827,16 @@ def hotbar_loop(engine):
                 states = slot_states(img, found)
                 boxes = found
                 digits = number_slots([slot_digit_costs(img, b) for b in boxes])
-                # a slot on cooldown has red text and maybe our timer over it: keep the name read before
-                names = [None if st == "cooldown" else read_slot(img, b)[1] for b, (st, _) in zip(boxes, states)]
+                names = []
+                for b, (st, _), d in zip(boxes, states, digits):
+                    if st != "cooldown":
+                        names.append(read_slot(img, b)[1])
+                    elif not (engine.slots.get(d) or {}).get("name"):
+                        # first seen on cooldown: red text reads worse, so only trust a known move's name
+                        n = read_slot(img, b)[1]
+                        names.append(n if n and n in _known else None)
+                    else:
+                        names.append(None)  # keep the name read before
                 engine.update_slots(boxes, states, digits, names, now)
             else:
                 x0, y0, x1 = boxes[0][0], boxes[0][1], boxes[-1][2]
@@ -1538,7 +1546,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "2.3.1"          # bump for every release; the tag is "v" + VERSION
+VERSION = "2.3.2"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
