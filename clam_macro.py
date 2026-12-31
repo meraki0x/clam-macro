@@ -320,6 +320,7 @@ def find_stats_panel(img, f=4):
 # The game's font is tiny and outlined, so Windows OCR misreads it. Each number is matched instead
 # against digit shapes cut from two real panels (assets/stat_font*.png), each number scaled to DIGIT_H tall.
 STAT_REF_W, DIGIT_H, STAT_MAX_COST = 459, 14, 0.27
+STAT_MIN_MARGIN = 0.15  # a digit must beat its closest lookalike by this much, or the stat is skipped
 STAT_ROWS = [("Durability", "StrikingPower"), ("UpperBodyMuscle", "StrikingSpeed"),
              ("LowerBodyMuscle", "Stamina"), ("RunningSpeed", "BoneCondition"), ("Fat", None)]
 # numbers in two real panels at different sizes: (top, bottom, left, right), text, cut between each character
@@ -336,7 +337,19 @@ _FONT_SRC = {"stat_font.png": [((86, 104, 136, 196), "2850.19", [137, 147, 156, 
              ((127, 143, 126, 167), "977.21", [126, 135, 143, 152, 154, 161, 167]),
              ((424, 443, 155, 210), "278.24", [155, 166, 174, 185, 188, 199, 210]),
              ((264, 280, 130, 160), "0.77", [130, 140, 143, 150, 160]),
-             ((405, 422, 107, 135), "1.69", [107, 113, 116, 125, 135])]}
+             ((405, 422, 107, 135), "1.69", [107, 113, 116, 125, 135])],
+             # two of the owner's own panels at the usual in-game size, so most digits there match exactly
+             "stat_font3.png": [((85, 103, 345, 404), "1466.47", [345, 351, 362, 372, 381, 384, 393, 404]),
+             ((109, 127, 162, 204), "155.45", [162, 168, 176, 184, 186, 195, 204]),
+             ((132, 148, 161, 205), "149.78", [161, 167, 177, 184, 186, 195, 205]),
+             ((132, 148, 323, 383), "3034.41", [323, 333, 344, 353, 365, 369, 378, 383]),
+             ((155, 173, 151, 204), "999.09", [151, 161, 171, 181, 183, 194, 204]),
+             ((507, 528, 191, 254), "297.42", [191, 203, 214, 226, 230, 243, 254])],
+             "stat_font4.png": [((85, 103, 358, 395), "1230", [358, 366, 375, 384, 395]),
+             ((109, 127, 163, 204), "121.48", [163, 169, 177, 182, 185, 195, 204]),
+             ((132, 148, 323, 384), "3025.14", [323, 333, 344, 353, 363, 366, 371, 384]),
+             ((155, 173, 151, 205), "980.06", [151, 161, 171, 182, 184, 195, 205]),
+             ((507, 528, 191, 257), "280.42", [191, 203, 214, 227, 232, 246, 257])]}
 _digits = []
 
 
@@ -488,6 +501,42 @@ def _read_dotted(img):
     return end[1], end[0] / max(1, W_)
 
 
+def _seg_diff(img, a, b, t):
+    from PIL import Image
+    seg = img.crop((a, 0, b, DIGIT_H)).resize((t.width, DIGIT_H), Image.BILINEAR).tobytes()
+    return sum(abs(p - q) for p, q in zip(seg, t.tobytes())) / 255 / DIGIT_H * (b - a) / t.width
+
+
+def _digit_margin(img, text):
+    """How clearly the digits of this reading beat their closest lookalikes: the smallest lead of any digit."""
+    shapes = {}
+    for ch, t in _digit_shapes():
+        shapes.setdefault(ch, []).append(t)
+    W_, inf = img.width, float("inf")
+    best = [[(inf, None)] * (W_ + 1) for _ in range(len(text) + 1)]  # cut the image into exactly these chars
+    best[0][0] = (0.0, (0,))
+    for i, ch in enumerate(text):
+        for a in range(W_):
+            if best[i][a][0] == inf:
+                continue
+            for t in shapes.get(ch, ()):
+                for ws in range(max(1, round(t.width * .8)), round(t.width * 1.25) + 1):
+                    b = a + ws
+                    if b <= W_:
+                        v = best[i][a][0] + _seg_diff(img, a, b, t) + 0.6
+                        if v < best[i + 1][b][0]:
+                            best[i + 1][b] = (v, best[i][a][1] + (b,))
+    cuts = best[len(text)][W_][1]
+    if not cuts:
+        return 0.0
+    lead = inf
+    for ch, a, b in zip(text, cuts, cuts[1:]):
+        if ch != ".":
+            cost = {k: min(_seg_diff(img, a, b, t) for t in ts) for k, ts in shapes.items() if k != "."}
+            lead = min(lead, min(v for k, v in cost.items() if k != ch) - cost[ch])
+    return lead
+
+
 def read_stats(panel):
     """{stat: value} for the stats it can read with confidence off a cropped stats panel."""
     from PIL import Image
@@ -515,7 +564,8 @@ def read_stats(panel):
             img, _, dot = _number_img(g, words[-1][0], words[-1][1], y0, y1)
             # two readers: one finds the dot by shape, one by matching; a reading with a dot wins, then the closer
             text, cost = min(_read_number(img, dot), _read_dotted(img), key=lambda r: ("." not in r[0], r[1]))
-            if cost <= STAT_MAX_COST and re.fullmatch(r"\d+(\.\d+)?", text):
+            if cost <= STAT_MAX_COST and re.fullmatch(r"\d+(\.\d+)?", text) \
+                    and _digit_margin(img, text) >= STAT_MIN_MARGIN:  # a near-tie (5/6/8): skip, don't guess
                 out[name] = float(text)
     return out
 
@@ -1665,7 +1715,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "2.6.0"          # bump for every release; the tag is "v" + VERSION
+VERSION = "2.6.1"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
