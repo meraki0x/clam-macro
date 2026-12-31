@@ -1004,7 +1004,7 @@ def send_discord(url, user_id, png=None, text=None):
 def screen_loop(engine, tray=None):
     """Once a second while Roblox is in front: save the stats panel when it opens, and catch ganks."""
     from PIL import ImageGrab
-    stats_open = fighting = False
+    stats_open = fighting = was_afk = False
     last_gank = -GANK_COOLDOWN
     while True:
         time.sleep(1)
@@ -1013,7 +1013,7 @@ def screen_loop(engine, tray=None):
             want = (c["stat_check"] or c["gank_alert"]) and not c["light_mode"]
             rect = client_rect(find_roblox()) if want and engine.focused() else None
             if not rect:
-                stats_open = fighting = False
+                stats_open = fighting = was_afk = False
                 continue
             bbox = (rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3])
             f = engine.frame
@@ -1032,7 +1032,10 @@ def screen_loop(engine, tray=None):
                     engine.ui_events.put(("stats", None))
             stats_open = bool(box)
             now_fighting = c["gank_alert"] and in_combat(img)
-            if now_fighting and not fighting and time.monotonic() - last_gank >= GANK_COOLDOWN:
+            afk = time.monotonic() - engine.last_real >= c["gank_afk"]
+            # was_afk: idle a second ago counts too, in case you already reacted to the hit
+            if now_fighting and not fighting and (afk or was_afk) \
+                    and time.monotonic() - last_gank >= GANK_COOLDOWN:
                 last_gank = time.monotonic()
                 save_png(img, GANK_PATH)
                 engine.ui_events.put(("gank", None))
@@ -1043,7 +1046,7 @@ def screen_loop(engine, tray=None):
                         png = f.read()
                     threading.Thread(target=webhook_job, args=(engine, c["webhook_url"], c["discord_id"], png),
                                      daemon=True).start()
-            fighting = now_fighting
+            fighting, was_afk = now_fighting, afk
         except Exception:
             log(traceback.format_exc())
 
@@ -1120,12 +1123,12 @@ DEFAULTS = {"light_mode": False, "autorun": False, "autoclick": False, "q_click"
             "anti_afk": False, "afk_vk": VK_AFK, "afk_name": "]",
             "dot": True, "dot_x": 50, "dot_y": 2, "stat_check": True,
             "menu_vk": VK_F5, "menu_name": "F5", "toggle_vk": VK_F6, "toggle_name": "F6",
-            "gank_alert": False, "gank_discord": False, "webhook_url": "", "discord_id": "", "unlocked": False,
+            "gank_alert": False, "gank_afk": 30, "gank_discord": False, "webhook_url": "", "discord_id": "", "unlocked": False,
             "style_return": False, "auto_use": False, "skip_cd": False, "style_slot": "1",
             "use_delay": 40, "return_delay": 90, "slots_off": [], "theme": "Clam", "ui_bg": False, "stam_bg": False,
             "stamina_bar": False, "stam_num": True, "stam_lock": False, "stam_combat": False, "stam_shiftlock": False, "stam_x": 58, "stam_y": 38,
             "stam_w": 14, "stam_h": 150}
-LIMITS = {"use_delay": (0, 300), "return_delay": (20, 600), "stam_x": (0, 100), "stam_y": (0, 100),
+LIMITS = {"gank_afk": (10, 300), "use_delay": (0, 300), "return_delay": (20, 600), "stam_x": (0, 100), "stam_y": (0, 100),
           "stam_w": (6, 60), "stam_h": (60, 400), "afk_vk": (1, 254), "menu_vk": (1, 254), "toggle_vk": (1, 254), "dot_x": (0, 100), "dot_y": (0, 100), "run_hold": (70, 300), "tap_gap": (10, 200), "cps": (1, 30), "burst": (1, 6)}
 
 
@@ -1715,7 +1718,7 @@ class Tray:
 
 
 # ---- updates (GitHub Releases) ---------------------------------------------
-VERSION = "2.6.1"          # bump for every release; the tag is "v" + VERSION
+VERSION = "2.7.0"          # bump for every release; the tag is "v" + VERSION
 REPO = "meraki0x/clam-macro"  # "owner/name" of the public GitHub repo
 ASSET = "ClamMacro.exe"    # the release file the updater downloads
 FROZEN = getattr(sys, "frozen", False)  # only the built .exe can update itself
@@ -2535,8 +2538,10 @@ def run_ui(engine, tray=None):
     # -- Ganks page
     gp = add_tab("Ganks", "\u2620", "CAUGHT IN COMBAT")
     left, right = columns(gp)
-    setting(left, "Gank alert", "While on, getting put in combat takes a screenshot and shows a "
-            "notification. Turn it off for normal fights. Roblox must be in front.", "gank_alert")
+    c = setting(left, "Gank alert", "While on, getting put in combat after you've been AFK takes a "
+                "screenshot and shows a notification. Normal fights don't count. Roblox must be in front.",
+                "gank_alert")
+    slider(c, "Counts as AFK after", "s", "gank_afk")
     c = setting(left, "Send to Discord", "Posts the screenshot to your server and pings you.", "gank_discord")
 
     def field(label, key, show=""):
